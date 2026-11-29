@@ -139,7 +139,8 @@ func identity(t *testing.T, e *env, url string) (tab, popup map[string]any) {
 			t.Errorf("%s: navigator.webdriver is %v", name, id["webdriver"])
 		case strings.Contains(fmt.Sprint(id["ua"], w["ua"]), "Headless"):
 			t.Errorf("%s: user agent names headless: %v / worker %v", name, id["ua"], w["ua"])
-		case h["arch"] == "" || h["pv"] == "" || h["fvl"] == "" || w["arch"] == "" || w["pv"] == "" || w["fvl"] == float64(0):
+		// Chrome on Linux reports no platform version, in a window too.
+		case h["arch"] == "" || h["fvl"] == "" || w["arch"] == "" || w["fvl"] == float64(0) || (runtime.GOOS == "darwin" && (h["pv"] == "" || w["pv"] == "")):
 			t.Errorf("%s: client hints incomplete: %v / worker %v", name, h, w)
 		case id["cdpLeak"] != false:
 			t.Errorf("%s: the console probe saw the protocol", name)
@@ -165,9 +166,21 @@ func TestIdentityAudit(t *testing.T) {
 	}
 	for _, pair := range [][2]string{{"--headless", "--windowed"}, {"--headless popup", "--windowed popup"}, {"--headless", "--headless popup"}} {
 		for k, v := range got[pair[0]] {
-			// Mirroring the real display into headless is done on macOS only, so far.
-			if runtime.GOOS != "darwin" && (k == "screen" || k == "dpr" || k == "chromeHeight") && pair[1] == "--windowed" {
+			// Mirroring the real display into headless is done on macOS only, so far. A CI machine has no GPU to compare.
+			if runtime.GOOS != "darwin" && (k == "screen" || k == "dpr" || k == "chromeHeight" || k == "gl") && strings.Contains(pair[1], "windowed") {
 				continue
+			}
+			if k == "screen" {
+				// The Dock resizes when a windowed Chrome adds its icon, so the usable height may move a few pixels.
+				var a, b [6]int
+				fmt.Sscanf(fmt.Sprint(v), "%d,%d,%d,%d,%d,%d", &a[0], &a[1], &a[2], &a[3], &a[4], &a[5])
+				fmt.Sscanf(fmt.Sprint(got[pair[1]][k]), "%d,%d,%d,%d,%d,%d", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5])
+				if d := a[3] - b[3]; d >= -8 && d <= 8 {
+					a[3] = b[3]
+				}
+				if a == b {
+					continue
+				}
 			}
 			if k != "stack" && !reflect.DeepEqual(v, got[pair[1]][k]) {
 				t.Errorf("%s differs between %s and %s:\n  %v\n  %v", k, pair[0], pair[1], v, got[pair[1]][k])

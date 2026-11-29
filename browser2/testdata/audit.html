@@ -33,7 +33,7 @@ window.__identity = async () => {
     langs: navigator.languages.join(','), hc: navigator.hardwareConcurrency, dm: navigator.deviceMemory, chromeKeys: window.chrome ? Object.keys(window.chrome).join(',') : null,
     perm, notif: Notification.permission, screen: [screen.width, screen.height, screen.availWidth, screen.availHeight, screen.colorDepth, screen.availTop].join(','),
     dpr: devicePixelRatio, chromeHeight: outerHeight - innerHeight, gl: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null, pdf: navigator.pdfViewerEnabled,
-    pointerFine: matchMedia('(pointer:fine)').matches, worker, cdpLeak: r.cdpLeak, stack: new Error('s').stack };
+    pointerFine: matchMedia('(pointer:fine)').matches, hover: matchMedia('(hover:hover)').matches, worker, cdpLeak: r.cdpLeak, stack: new Error('s').stack };
 };
 window.__input = () => { const e = r.events, f = t => e.filter(x => x.t === t), d = f('mousedown'), u = f('mouseup'), k = f('keydown').filter(x => x.key.length === 1);
   return { moves: f('mousemove').length, allTrusted: e.every(x => x.trusted), pressMs: d.map((x, i) => Math.round(u[i].ts - x.ts)), clicks: d.map(x => [x.x, x.y]),

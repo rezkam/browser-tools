@@ -63,6 +63,10 @@ func chromeArgs(l *lease) []string {
 	if l.Mode == "headless" {
 		a = append(a, "--headless=new", "--disable-blink-features=AutomationControlled")
 		a = append(a, screenFlags()...)
+		if runtime.GOOS == "linux" {
+			// Headless Linux has no input device, so pages would see no mouse. 4 is a fine pointer, 2 is hover.
+			a = append(a, "--blink-settings=primaryPointerType=4,availablePointerTypes=4,primaryHoverType=2,availableHoverTypes=2")
+		}
 	}
 	if len(l.Extensions) > 0 {
 		a = append(a, "--enable-unsafe-extension-debugging")
