@@ -850,3 +850,18 @@ func TestCrossSiteFrame(t *testing.T) {
 		t.Errorf("the click did not reach the frame:\n%s", out)
 	}
 }
+
+// A script with its own protocol client needs the browser's address: start --json reports it.
+func TestStartReportsBrowserURL(t *testing.T) {
+	e := newEnv(t)
+	var st struct{ Session, BrowserURL string }
+	if err := json.Unmarshal([]byte(e.ok("start", "--json")), &st); err != nil || st.Session == "" {
+		t.Fatalf("start --json: %v", err)
+	}
+	resp, err := http.Get(st.BrowserURL + "/json/version")
+	if err != nil {
+		t.Fatalf("browserUrl %q does not answer: %v", st.BrowserURL, err)
+	}
+	resp.Body.Close()
+	e.ok("stop", "--session", st.Session)
+}

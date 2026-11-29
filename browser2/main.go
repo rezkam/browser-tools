@@ -40,7 +40,8 @@ On "challenge", stop and ask the person; do not retry.`,
   --lifetime <duration> maximum lifetime. Default 12h
   --keep               no idle limit (the lifetime still applies)
   --keep-last <n>      remember the last n steps in memory for: record save-last
-  --keep-last-network  also remember their requests (keeps network tracking on)`,
+  --keep-last-network  also remember their requests (keeps network tracking on)
+  --json               print session and browserUrl, for a script that drives Chrome itself (give it --idle: the host cannot see its activity)`,
 	"stop": `browser2 stop [--session <name>] [--all] [--clean]
   --clean also removes the cached profile copy.`,
 	"ps": `browser2 ps [--events]

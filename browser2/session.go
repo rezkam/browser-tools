@@ -37,7 +37,7 @@ type lease struct {
 	KeepLast    int       `json:"keepLast,omitempty"`
 	KeepLastNet bool      `json:"keepLastNetwork,omitempty"`
 	Version     string    `json:"version"`
-	port        int
+	Port        int       `json:"port"`
 }
 
 func sessionsDir() string           { return filepath.Join(cacheDir(), "sessions") }
@@ -188,7 +188,9 @@ func cmdStart(args []string) (M, error) {
 		if _, err := request(l.Name, "status", nil, 2*time.Second); err == nil {
 			logEvent("started", l.Name, M{"mode": l.Mode, "profile": l.Profile, "purpose": l.Purpose})
 			text := fmt.Sprintf("session %s started (%s%s)\nexport BROWSER2_SESSION=%s", l.Name, l.Mode, map[bool]string{true: ", profile " + l.Profile}[l.Profile != ""], l.Name)
-			return M{"text": text, "session": l.Name, "mode": l.Mode}, nil
+			// For scripts that bring their own protocol client. The host does not see their activity, so they should set --idle.
+			readJSON(filepath.Join(dir, "lease.json"), l)
+			return M{"text": text, "session": l.Name, "mode": l.Mode, "browserUrl": fmt.Sprintf("http://127.0.0.1:%d", l.Port)}, nil
 		}
 		select {
 		case <-exited:

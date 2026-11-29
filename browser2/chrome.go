@@ -60,7 +60,7 @@ func screenFlags() []string {
 }
 
 func chromeArgs(l *lease) []string {
-	a := []string{"--remote-debugging-port=" + strconv.Itoa(l.port), "--remote-debugging-address=127.0.0.1", "--user-data-dir=" + l.UserDataDir,
+	a := []string{"--remote-debugging-port=" + strconv.Itoa(l.Port), "--remote-debugging-address=127.0.0.1", "--user-data-dir=" + l.UserDataDir,
 		"--no-first-run", "--no-default-browser-check", "--disable-sync"}
 	if l.Profile != "" {
 		a = append(a, "--profile-directory="+l.Profile)
@@ -97,7 +97,7 @@ func launchChrome(l *lease) (int, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	l.port = ln.Addr().(*net.TCPAddr).Port
+	l.Port = ln.Addr().(*net.TCPAddr).Port
 	ln.Close()
 	args := chromeArgs(l)
 	env := os.Environ()
@@ -129,7 +129,7 @@ func launchChrome(l *lease) (int, string, error) {
 	}
 	l.ChromePid, l.ChromeStart = pid, procStart(pid)
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
-		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/version", l.port))
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/json/version", l.Port))
 		if err != nil {
 			continue
 		}
