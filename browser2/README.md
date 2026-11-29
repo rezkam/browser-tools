@@ -47,6 +47,5 @@ Chrome or Chromium. `sqlite3` for `--profile` (it strips the Google identity fro
 
 ## Not done
 
-- On Linux, headless reports a default 1920x1080 display instead of mirroring the real one.
+- On Linux, headless mirrors the display size when one exists, but not its panels.
 - One session per profile copy at a time.
-- Frames in other processes (cross-site iframes) are read and clicked, but that path has no test.

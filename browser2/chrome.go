@@ -43,6 +43,15 @@ func screenFlags() []string {
 			}
 		}
 	}
+	if out, err := exec.Command("xrandr", "--current").Output(); runtime.GOOS == "linux" && err == nil {
+		// "Screen 0: minimum 8 x 8, current 1280 x 1024, ..." Panels are not known here, so no insets.
+		var w, h float64
+		if _, cur, ok := strings.Cut(string(out), "current "); ok {
+			if c, _ := fmt.Sscanf(cur, "%f x %f", &w, &h); c == 2 {
+				n = []float64{w, h, 1, 24, 0, 0, 0, 0}
+			}
+		}
+	}
 	k := n[2]
 	return []string{
 		fmt.Sprintf("--screen-info={%vx%v devicePixelRatio=%v colorDepth=%v workAreaTop=%v workAreaBottom=%v workAreaLeft=%v workAreaRight=%v}", n[0], n[1], k, n[3], n[4], n[5], n[6], n[7]),

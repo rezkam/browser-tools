@@ -166,8 +166,8 @@ func TestIdentityAudit(t *testing.T) {
 	}
 	for _, pair := range [][2]string{{"--headless", "--windowed"}, {"--headless popup", "--windowed popup"}, {"--headless", "--headless popup"}} {
 		for k, v := range got[pair[0]] {
-			// Mirroring the real display into headless is done on macOS only, so far. A CI machine has no GPU to compare.
-			if runtime.GOOS != "darwin" && (k == "screen" || k == "dpr" || k == "chromeHeight" || k == "gl") && strings.Contains(pair[1], "windowed") {
+			// A CI machine has no GPU to compare, and no window manager to give a window its usual frame.
+			if runtime.GOOS != "darwin" && (k == "chromeHeight" || k == "gl") && strings.Contains(pair[1], "windowed") {
 				continue
 			}
 			if k == "screen" {
@@ -821,5 +821,30 @@ func TestExtension(t *testing.T) {
 	}
 	if out, err := e.run("start", "--extension", filepath.Dir(dir)); err == nil {
 		t.Errorf("a directory without a manifest was accepted: %s", out)
+	}
+}
+
+// A frame from another site lives in another process. It is read with the page and clicked at its place in the page.
+func TestCrossSiteFrame(t *testing.T) {
+	inner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/html")
+		w.Write([]byte(`<button onclick="this.textContent='Framed done'">Framed button</button>`))
+	}))
+	defer inner.Close()
+	outer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "text/html")
+		// localhost and 127.0.0.1 are different sites, so Chrome isolates the frame.
+		w.Write([]byte(`<title>Outer</title><h1>Outer</h1><div style="height:120px"></div><iframe style="margin-left:200px" width=400 height=200 src="` + strings.Replace(inner.URL, "127.0.0.1", "localhost", 1) + `"></iframe>`))
+	}))
+	defer outer.Close()
+	e := newEnv(t)
+	e.ok("start")
+	e.ok("nav", outer.URL)
+	if out := e.ok("read"); !strings.Contains(out, `button "Framed button" [e`) {
+		t.Fatalf("the frame is missing from the outline:\n%s", out)
+	}
+	e.ok("act", "click", `button "Framed button"`)
+	if out := e.ok("read"); !strings.Contains(out, `button "Framed done"`) {
+		t.Errorf("the click did not reach the frame:\n%s", out)
 	}
 }
