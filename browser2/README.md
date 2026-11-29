@@ -47,5 +47,5 @@ Chrome or Chromium. `sqlite3` for `--profile` (it strips the Google identity fro
 
 ## Not done
 
-- On Linux, headless mirrors the display size when one exists, but not its panels.
+- On Linux, headless mirrors the display size when one exists and `xrandr` is installed, but not its panels.
 - One session per profile copy at a time.

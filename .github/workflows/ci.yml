@@ -105,7 +105,7 @@ jobs:
       - name: Test on Linux, with a display for the windowed audit
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb x11-xserver-utils
           xvfb-run -a go test -count=1 -timeout 15m ./...
 
       - name: Test on macOS
