@@ -305,7 +305,8 @@ func TestSweepAfterHostKilled(t *testing.T) {
 	if out := e.ok("ps"); out != "no sessions running" {
 		t.Errorf("ps after sweep: %s", out)
 	}
-	if alive(l.ChromePid, l.ChromeStart) || chromeProcs(e.cache) != "" {
+	// A killed Chrome can linger as a zombie where nothing reaps it; a zombie has no command line.
+	if chromeProcs(e.cache) != "" {
 		t.Errorf("Chrome survived the sweep: %s", chromeProcs(e.cache))
 	}
 	if _, err := os.Stat(decoy); err != nil {
