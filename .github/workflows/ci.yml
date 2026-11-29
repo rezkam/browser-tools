@@ -68,3 +68,46 @@ jobs:
       - name: macOS hidden app launcher regression
         if: runner.os == 'macOS'
         run: node --test test/e2e/headless-dock.test.mjs
+
+  browser2:
+    name: browser2 (Go)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: browser2
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: browser2/go.mod
+          cache-dependency-path: browser2/go.sum
+
+      - name: Format and vet
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+
+      # NSWorkspace does not expose CDP on the hosted macOS runner, so launch the executable directly there.
+      - name: Select direct Chrome executable on hosted macOS
+        if: runner.os == 'macOS'
+        run: |
+          printf '%s\n' '#!/bin/sh' 'exec "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" "$@"' > "$RUNNER_TEMP/browser2-chrome"
+          chmod 700 "$RUNNER_TEMP/browser2-chrome"
+          echo "BROWSER2_CHROME_BIN=$RUNNER_TEMP/browser2-chrome" >> "$GITHUB_ENV"
+
+      - name: Test on Linux, with a display for the windowed audit
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg xvfb
+          xvfb-run -a go test -count=1 -timeout 15m ./...
+
+      - name: Test on macOS
+        if: runner.os == 'macOS'
+        run: go test -count=1 -timeout 15m ./...

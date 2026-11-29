@@ -21,3 +21,6 @@ artifacts/
 .pi/
 .tmp-*.mjs
 *.tmp.mjs
+
+# browser2 build output
+browser2/browser2

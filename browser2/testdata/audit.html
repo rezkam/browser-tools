@@ -1,0 +1,41 @@
+<!doctype html><html><head><title>Audit</title></head><body style="margin:0">
+<h1>Audit page</h1>
+<form id=f onsubmit="event.preventDefault(); document.getElementById('out').textContent = 'submitted ' + new FormData(this).get('email') + ' ' + new FormData(this).get('plan') + ' ' + (document.getElementById('agree').checked ? 'agreed' : 'no'); fetch('/api/submit', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({email: new FormData(this).get('email'), password: new FormData(this).get('pw')})})">
+<label>Email <input name=email type=text></label>
+<label>Password <input name=pw type=password></label>
+<label>Plan <select name=plan><option>Free</option><option>Team</option><option>Enterprise</option></select></label>
+<label><input id=agree type=checkbox> I agree</label>
+<label>Avatar <input id=file type=file onchange="document.getElementById('out').textContent = 'file ' + this.files[0].name"></label>
+<button type=submit>Sign up</button>
+</form>
+<button id=dlg onclick="alert('hello dialog'); document.getElementById('out').textContent='after dialog'">Open dialog</button>
+<button id=fail onclick="fetch('/api/fail').then(() => document.getElementById('out').textContent='failed call done')">Call failing API</button>
+<button id=dis disabled>Disabled</button>
+<button id=hov onkeydown="document.getElementById('out').textContent='key '+event.key">Hover me</button>
+<a href="/second">Second page</a>
+<a href="/redirect">Redirect link</a>
+<a href="/" target="_blank">Open popup</a>
+<p id=out>nothing yet</p>
+<div style="height:2400px"></div>
+<button id=far onclick="document.getElementById('out').textContent='far clicked'">Far button</button>
+<script>
+const r = window.__r = { cdpLeak: false, events: [] };
+const e = new Error('x'); Object.defineProperty(e, 'stack', { get() { r.cdpLeak = true; return ''; } });
+setInterval(() => { console.debug(e); }, 50);
+for (const t of ['mousemove','mousedown','mouseup','click','keydown','keyup','wheel'])
+  addEventListener(t, ev => r.events.push({ t, trusted: ev.isTrusted, x: ev.clientX, y: ev.clientY, key: ev.key, ts: ev.timeStamp }), true);
+const hints = n => n.userAgentData ? n.userAgentData.getHighEntropyValues(['architecture','platformVersion','fullVersionList','bitness']).then(h => ({ brands: h.brands.map(b => b.brand + b.version).join('|'), arch: h.architecture, pv: h.platformVersion, fvl: h.fullVersionList.map(b => b.brand + b.version).join('|'), bitness: h.bitness, platform: h.platform })) : null;
+window.__identity = async () => {
+  const gl = document.createElement('canvas').getContext('webgl'); const dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+  let perm = null; try { perm = (await navigator.permissions.query({ name: 'notifications' })).state; } catch (x) { perm = 'err'; }
+  const worker = await new Promise(res => { const w = new Worker(URL.createObjectURL(new Blob([`(${async () => { const h = navigator.userAgentData ? await navigator.userAgentData.getHighEntropyValues(['architecture','platformVersion','fullVersionList']) : null; postMessage({ ua: navigator.userAgent, arch: h && h.architecture, pv: h && h.platformVersion, fvl: h && h.fullVersionList.length }); }})()`]))); w.onmessage = m => res(m.data); setTimeout(() => res('timeout'), 3000); });
+  return { webdriver: navigator.webdriver, ua: navigator.userAgent, hints: await hints(navigator), plugins: navigator.plugins.length, mime: navigator.mimeTypes.length,
+    langs: navigator.languages.join(','), hc: navigator.hardwareConcurrency, dm: navigator.deviceMemory, chromeKeys: window.chrome ? Object.keys(window.chrome).join(',') : null,
+    perm, notif: Notification.permission, screen: [screen.width, screen.height, screen.availWidth, screen.availHeight, screen.colorDepth, screen.availTop].join(','),
+    dpr: devicePixelRatio, chromeHeight: outerHeight - innerHeight, gl: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null, pdf: navigator.pdfViewerEnabled,
+    pointerFine: matchMedia('(pointer:fine)').matches, worker, cdpLeak: r.cdpLeak, stack: new Error('s').stack };
+};
+window.__input = () => { const e = r.events, f = t => e.filter(x => x.t === t), d = f('mousedown'), u = f('mouseup'), k = f('keydown').filter(x => x.key.length === 1);
+  return { moves: f('mousemove').length, allTrusted: e.every(x => x.trusted), pressMs: d.map((x, i) => Math.round(u[i].ts - x.ts)), clicks: d.map(x => [x.x, x.y]),
+    keyGaps: k.slice(1).map((x, i) => Math.round(x.ts - k[i].ts)), wheels: f('wheel').length, scrollY: Math.round(scrollY) }; };
+</script></body></html>
