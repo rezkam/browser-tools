@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -13,7 +15,6 @@ const SQLITE_AVAILABLE = (() => {
 import {
   DEFAULT_PORT,
   CACHE_DIR,
-  CHROME_BIN,
   CHROME_SRC,
   FRESH_PROFILE_DIR,
   PROFILE_DST,
@@ -27,36 +28,21 @@ import {
   buildChromeProfilesConfig,
   ensureBrowserToolsConfig,
   ensureChromeProfilesConfig,
-  freshProfileDirForPort,
-  findAvailablePort,
   isPortOccupied,
-  devToolsActivePortMatches,
   activePage,
-  acquirePortLock,
   chromeLaunchArgs,
   chromeUserAgentForMajor,
   googleCookieDeleteSql,
   stripGoogleIdentityFromProfileCopy,
   fileExists,
   hasFlag,
-  managedChromeCommandSafety,
-  managedBrowserOwnershipSafety,
   normalizePort,
   optionValue,
   parsePositiveIntegerOption,
-  ownerTokenHash,
-  parseOwnerId,
-  parseOwnerToken,
   parsePort,
-  pidFileForPort,
-  portLockDirForPort,
   dedicatedPage,
-  profileDataDirForPort,
   profileSyncItems,
   profileSyncRsyncCommands,
-  profileSyncStateFileForPort,
-  pruneChromeClones,
-  readProfileSyncState,
   readBrowserToolsConfig,
   readChromeProfilesConfig,
   requiredOptionValue,
@@ -64,12 +50,10 @@ import {
   resolveStartProfileName,
   resolveTaskProfile,
   setTaskProfiles,
-  startChrome,
-  stateFileForPort,
-  stripBrowserSessionArgs,
-  syncChromeProfile,
+  copyChromeProfile,
   timestampedTmpPath,
   validateProfileName,
+  launchHeadlessChromeApp,
   waitForChromeReady,
   writeChromeProfilesConfig,
 } from '../scripts/browser-control.mjs';
@@ -106,112 +90,8 @@ test('parsePositiveIntegerOption accepts only present positive integer option va
 test('value option parsers reject missing and option-like values', () => {
   assert.throws(() => parsePort(['--port']), /Missing value after --port/);
   assert.throws(() => parsePort(['--port', '--owner-token', 'token-a']), /Missing value after --port/);
-  assert.throws(() => parseOwnerToken(['--owner-token']), /Missing value after --owner-token/);
-  assert.throws(() => parseOwnerToken(['--owner-token', '--port', '9333']), /Missing value after --owner-token/);
-  assert.throws(() => parseOwnerId(['--owner-id', '--port', '9333']), /Missing value after --owner-id/);
-  assert.throws(() => parseOwnerId(['--agent-id']), /Missing value after --agent-id/);
   assert.throws(() => requiredOptionValue(['--profile', '--sync'], '--profile', null), /Missing value after --profile/);
   assert.throws(() => requiredOptionValue(['--config-dir'], '--config-dir', undefined), /Missing value after --config-dir/);
-});
-
-test('owner token parsing and hashing define the Browser Tools ownership surface', () => {
-  const args = ['--owner-token', 'token-a', '--agent-id', 'agent-a', '--port', '9333', 'document.title'];
-
-  assert.equal(parseOwnerToken(args), 'token-a');
-  assert.equal(parseOwnerId(args), 'agent-a');
-  assert.equal(ownerTokenHash('token-a'), ownerTokenHash('token-a'));
-  assert.notEqual(ownerTokenHash('token-a'), ownerTokenHash('token-b'));
-  assert.deepEqual(stripBrowserSessionArgs(args), ['document.title']);
-  assert.deepEqual(stripBrowserSessionArgs(['article', '9333', '--owner-token', 'token-a'], { stripPositionalPort: true }), ['article']);
-  assert.throws(() => ownerTokenHash(''), /Missing browser owner token/);
-});
-
-test('managed browser ownership requires the matching owner token', () => {
-  const state = {
-    managedBy: 'browser-tools',
-    ownerId: 'agent-a',
-    ownerTokenHash: ownerTokenHash('token-a'),
-  };
-
-  assert.equal(managedBrowserOwnershipSafety({ state, ownerToken: 'token-a' }).ok, true);
-  assert.equal(managedBrowserOwnershipSafety({ state, ownerToken: null }).reason, 'missing-owner-token');
-  assert.equal(managedBrowserOwnershipSafety({ state, ownerToken: 'token-b' }).reason, 'owner-token-mismatch');
-  assert.equal(managedBrowserOwnershipSafety({ state: { managedBy: 'browser-tools' }, ownerToken: 'token-a' }).reason, 'missing-state-owner-token');
-});
-
-test('stopping can reclaim an unowned browser, while adopting and connecting still cannot', () => {
-  // Its owner token was generated for a caller that has exited, so no token can address it again.
-  const unowned = { managedBy: 'browser-tools', ownerId: null, ownerTokenHash: ownerTokenHash('lost-token') };
-  const owned = { managedBy: 'browser-tools', ownerId: 'agent-a', ownerTokenHash: ownerTokenHash('token-a') };
-
-  const reclaim = managedBrowserOwnershipSafety({ state: unowned, ownerToken: null, allowUnowned: true });
-  assert.equal(reclaim.ok, true, 'an unowned browser must be stoppable or it leaks forever');
-  assert.equal(reclaim.reclaimedUnowned, true, 'reclaiming someone else nobody owns must be reported, not silent');
-
-  assert.equal(
-    managedBrowserOwnershipSafety({ state: owned, ownerToken: null, allowUnowned: true }).reason,
-    'missing-owner-token',
-    'an owned browser still needs its token even when reclaiming is allowed',
-  );
-  assert.equal(
-    managedBrowserOwnershipSafety({ state: unowned, ownerToken: null }).reason,
-    'missing-owner-token',
-    'adoption and connection never opt in, so an unowned browser cannot be hijacked',
-  );
-});
-
-test('port locks are atomic and releasable', () => {
-  const lock = acquirePortLock(65432, { ownerId: 'agent-a', staleMs: 1000 });
-  assert.ok(lock, 'first lock should be acquired');
-  try {
-    assert.equal(acquirePortLock(65432, { ownerId: 'agent-b', staleMs: 1000 }), null);
-    assert.equal(fileExists(join(portLockDirForPort(65432), 'lock.json')), true);
-  } finally {
-    lock.release();
-  }
-
-  assert.equal(acquirePortLock(65432, { ownerId: 'agent-b', staleMs: 1000 })?.lockDir, portLockDirForPort(65432));
-  rmSync(portLockDirForPort(65432), { recursive: true, force: true });
-});
-
-test('a corrupt lock.json is treated as stale, not a fatal error', () => {
-  const lockDir = portLockDirForPort(65431);
-  rmSync(lockDir, { recursive: true, force: true });
-  mkdirSync(lockDir, { recursive: true });
-  writeFileSync(join(lockDir, 'lock.json'), '{ this is not valid json');
-  // Backdate the lock so it is stale by age; a corrupt lock must then be recovered, never throw.
-  const past = new Date(Date.now() - 3_600_000);
-  utimesSync(lockDir, past, past);
-  try {
-    const lock = acquirePortLock(65431, { ownerId: 'agent-a', staleMs: 1000 });
-    assert.ok(lock, 'a stale corrupt lock should be removed and the port re-acquired');
-    assert.equal(typeof lock.release, 'function');
-  } finally {
-    rmSync(lockDir, { recursive: true, force: true });
-  }
-});
-
-test('readProfileSyncState treats a corrupt per-port state file as a cache miss', () => {
-  const previousCacheDir = process.env.BROWSER_TOOLS_CACHE_DIR;
-  const tmp = mkdtempSync(join(tmpdir(), 'sync-state-corrupt-'));
-  try {
-    process.env.BROWSER_TOOLS_CACHE_DIR = tmp;
-    writeFileSync(profileSyncStateFileForPort(9222), '{ truncated');
-    // Must not throw; a corrupt generated cache file should read as null so start resyncs.
-    assert.equal(readProfileSyncState(9222), null);
-  } finally {
-    if (previousCacheDir === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
-    else process.env.BROWSER_TOOLS_CACHE_DIR = previousCacheDir;
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('per-port user data dirs isolate concurrent managed browsers', () => {
-  assert.match(profileDataDirForPort(9222), /chrome-data-9222$/);
-  assert.match(profileDataDirForPort(9223), /chrome-data-9223$/);
-  assert.notEqual(profileDataDirForPort(9222), profileDataDirForPort(9223));
-  assert.match(freshProfileDirForPort(9222), /chrome-fresh-9222$/);
-  assert.notEqual(freshProfileDirForPort(9222), freshProfileDirForPort(9223));
 });
 
 test('private Browser Tools config discovers profiles, active profiles, and task preferences outside the repo', () => {
@@ -387,8 +267,7 @@ test('profile sync fails fast when rsync exits non-zero', () => {
     process.env.PATH = `${binDir}:${previousPath}`;
     process.env.BROWSER_TOOLS_CACHE_DIR = cacheDir;
 
-    assert.throws(() => syncChromeProfile('Default', { force: true, port: 65401, sourceDir, destDir }), /rsync failed for Local State: exit status 7/);
-    assert.equal(existsSync(profileSyncStateFileForPort(65401)), false);
+    assert.throws(() => copyChromeProfile('Default', { sourceDir, destDir, includeGoogle: true }), /rsync failed for Local State: exit status 7/);
   } finally {
     if (previousPath === undefined) delete process.env.PATH;
     else process.env.PATH = previousPath;
@@ -410,8 +289,7 @@ test('profile sync fails when requested Chrome profile folder is missing', () =>
     process.env.BROWSER_TOOLS_CACHE_DIR = cacheDir;
 
     assert.throws(() => profileSyncRsyncCommands('Default', { sourceDir, destDir, checkExists: true }), /Chrome profile folder not found/);
-    assert.throws(() => syncChromeProfile('Default', { force: true, port: 65403, sourceDir, destDir }), /Chrome profile folder not found/);
-    assert.equal(existsSync(profileSyncStateFileForPort(65403)), false);
+    assert.throws(() => copyChromeProfile('Default', { sourceDir, destDir, includeGoogle: true }), /Chrome profile folder not found/);
   } finally {
     if (previousCacheDir === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
     else process.env.BROWSER_TOOLS_CACHE_DIR = previousCacheDir;
@@ -438,8 +316,7 @@ test('profile sync fails fast when rsync is terminated by signal', () => {
     process.env.PATH = `${binDir}:${previousPath}`;
     process.env.BROWSER_TOOLS_CACHE_DIR = cacheDir;
 
-    assert.throws(() => syncChromeProfile('Default', { force: true, port: 65402, sourceDir, destDir }), /rsync failed for Local State: terminated by signal SIGTERM/);
-    assert.equal(existsSync(profileSyncStateFileForPort(65402)), false);
+    assert.throws(() => copyChromeProfile('Default', { sourceDir, destDir, includeGoogle: true }), /rsync failed for Local State: terminated by signal SIGTERM/);
   } finally {
     if (previousPath === undefined) delete process.env.PATH;
     else process.env.PATH = previousPath;
@@ -484,86 +361,6 @@ test('profile sync plan is allow-listed to auth and browser state, not whole pro
   assert.throws(() => validateProfileName('nested/profile'), /Invalid Chrome profile folder name/);
 });
 
-test('pruneChromeClones removes stale clone artifacts and preserves non-clone cache files', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'bt-prune-'));
-  const previous = process.env.BROWSER_TOOLS_CACHE_DIR;
-  process.env.BROWSER_TOOLS_CACHE_DIR = tmp;
-  try {
-    // stale profile clone with full lifecycle + sync-state litter
-    mkdirSync(join(tmp, 'chrome-data-9601'));
-    writeFileSync(join(tmp, 'chrome-data-9601', 'Local State'), '{}');
-    writeFileSync(join(tmp, 'chrome-9601.pid'), '123');
-    writeFileSync(join(tmp, 'chrome-9601.json'), '{}');
-    writeFileSync(join(tmp, 'chrome-profile-sync-9601.json'), '{}');
-    // stale fresh (no-auth) clone
-    mkdirSync(join(tmp, 'chrome-fresh-9602'));
-    // orphan sync-state json with no matching clone dir
-    writeFileSync(join(tmp, 'chrome-profile-sync-9603.json'), '{}');
-    // non-clone cache entries that must survive
-    writeFileSync(join(tmp, 'ai-chat-browser.json'), '{}');
-    mkdirSync(join(tmp, 'ai-chat-conversations'));
-
-    // dry run reports work but deletes nothing
-    const dry = pruneChromeClones({ dryRun: true });
-    assert.equal(dry.removed.length, 3);
-    assert.ok(existsSync(join(tmp, 'chrome-data-9601')));
-    assert.ok(existsSync(join(tmp, 'chrome-profile-sync-9603.json')));
-
-    const result = pruneChromeClones();
-    assert.equal(result.removed.length, 3);
-    assert.ok(!existsSync(join(tmp, 'chrome-data-9601')));
-    assert.ok(!existsSync(join(tmp, 'chrome-9601.pid')));
-    assert.ok(!existsSync(join(tmp, 'chrome-9601.json')));
-    assert.ok(!existsSync(join(tmp, 'chrome-profile-sync-9601.json')));
-    assert.ok(!existsSync(join(tmp, 'chrome-fresh-9602')));
-    assert.ok(!existsSync(join(tmp, 'chrome-profile-sync-9603.json')));
-    // non-clone files preserved
-    assert.ok(existsSync(join(tmp, 'ai-chat-browser.json')));
-    assert.ok(existsSync(join(tmp, 'ai-chat-conversations')));
-  } finally {
-    if (previous === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
-    else process.env.BROWSER_TOOLS_CACHE_DIR = previous;
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('pruneChromeClones keeps the ports listed in keepPorts (protects an in-progress start)', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'bt-prune-keep-'));
-  const previous = process.env.BROWSER_TOOLS_CACHE_DIR;
-  process.env.BROWSER_TOOLS_CACHE_DIR = tmp;
-  try {
-    mkdirSync(join(tmp, 'chrome-data-9611'));
-    mkdirSync(join(tmp, 'chrome-data-9612'));
-    const result = pruneChromeClones({ keepPorts: [9611] });
-    assert.ok(existsSync(join(tmp, 'chrome-data-9611')), 'kept port must survive');
-    assert.ok(!existsSync(join(tmp, 'chrome-data-9612')), 'other stale clone must be removed');
-    assert.equal(result.removed.length, 1);
-  } finally {
-    if (previous === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
-    else process.env.BROWSER_TOOLS_CACHE_DIR = previous;
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('pruneChromeClones skips a port that has an active start lock', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'bt-prune-lock-'));
-  const previous = process.env.BROWSER_TOOLS_CACHE_DIR;
-  process.env.BROWSER_TOOLS_CACHE_DIR = tmp;
-  try {
-    mkdirSync(join(tmp, 'chrome-data-9621')); // a concurrent start's just-synced clone
-    mkdirSync(portLockDirForPort(9621));       // that start still holds the port lock, no process yet
-    mkdirSync(join(tmp, 'chrome-data-9622')); // an unrelated stale clone
-    const result = pruneChromeClones();
-    assert.ok(existsSync(join(tmp, 'chrome-data-9621')), 'a locked port clone must survive');
-    assert.ok(!existsSync(join(tmp, 'chrome-data-9622')), 'the unlocked stale clone must be removed');
-    assert.ok(result.kept.some((entry) => entry.port === 9621 && entry.reason === 'start-locked'));
-  } finally {
-    if (previous === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
-    else process.env.BROWSER_TOOLS_CACHE_DIR = previous;
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
 test('stripGoogleIdentityFromProfileCopy records errors when sqlite3 is unavailable', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'strip-fail-'));
   try {
@@ -578,100 +375,21 @@ test('stripGoogleIdentityFromProfileCopy records errors when sqlite3 is unavaila
   }
 });
 
-test('managedChromeCommandSafety refuses main Chrome and accepts only exact managed state', () => {
-  const state = {
-    managedBy: 'browser-tools',
-    pid: 123,
-    port: 9222,
-    userDataDir: PROFILE_DST,
-    managedToken: 'token-1',
-    args: [
-      '--remote-debugging-port=9222',
-      `--user-data-dir=${PROFILE_DST}`,
-      '--pi-browser-tools-managed=token-1',
-    ],
-  };
-  const mainChromeCommand = `${CHROME_BIN} --flag-switches-begin`;
-  const managedCommand = `${CHROME_BIN} --remote-debugging-port=9222 --user-data-dir=${PROFILE_DST} --pi-browser-tools-managed=token-1`;
-  const previousOverrideCommand = `/opt/browser-v1 --remote-debugging-port=9222 --user-data-dir=${PROFILE_DST} --pi-browser-tools-managed=token-1`;
-
-  assert.equal(managedChromeCommandSafety({ pid: 123, port: 9222, state, command: mainChromeCommand }).ok, false);
-  assert.equal(managedChromeCommandSafety({ pid: 123, port: 9222, state, command: mainChromeCommand }).reason, 'debug-port-mismatch');
-  assert.equal(managedChromeCommandSafety({ pid: 123, port: 9222, state, command: managedCommand }).ok, true);
-  assert.equal(
-    managedChromeCommandSafety({ pid: 123, port: 9222, state, command: previousOverrideCommand }).ok,
-    true,
-    'managed lifecycle identity must survive a configured binary change',
-  );
-});
-
-test('startChrome fails invalid Chrome binary without leaving lifecycle files or lock', async () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'browser-start-missing-bin-test-'));
-  const cacheDir = join(tmp, 'cache');
-  const port = 65405;
-  const previousChromeBin = process.env.BROWSER_TOOLS_CHROME_BIN;
-  const previousCacheDir = process.env.BROWSER_TOOLS_CACHE_DIR;
-  try {
-    process.env.BROWSER_TOOLS_CHROME_BIN = join(tmp, 'missing-chrome');
-    process.env.BROWSER_TOOLS_CACHE_DIR = cacheDir;
-
-    await assert.rejects(() => startChrome({ port, ownerToken: 'token-a', ownerId: 'binary-check' }), /Chrome binary not found/);
-    assert.equal(existsSync(pidFileForPort(port)), false);
-    assert.equal(existsSync(stateFileForPort(port)), false);
-    assert.equal(existsSync(portLockDirForPort(port)), false);
-  } finally {
-    if (previousChromeBin === undefined) delete process.env.BROWSER_TOOLS_CHROME_BIN;
-    else process.env.BROWSER_TOOLS_CHROME_BIN = previousChromeBin;
-    if (previousCacheDir === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
-    else process.env.BROWSER_TOOLS_CACHE_DIR = previousCacheDir;
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('startChrome refuses an ownerless start before creating lifecycle files', async () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'browser-start-ownerless-test-'));
-  const cacheDir = join(tmp, 'cache');
-  const port = 65406;
-  const previousChromeBin = process.env.BROWSER_TOOLS_CHROME_BIN;
-  const previousCacheDir = process.env.BROWSER_TOOLS_CACHE_DIR;
-  try {
-    // A missing binary keeps this test from launching a real browser if the owner check is absent.
-    process.env.BROWSER_TOOLS_CHROME_BIN = join(tmp, 'missing-chrome');
-    process.env.BROWSER_TOOLS_CACHE_DIR = cacheDir;
-
-    await assert.rejects(() => startChrome({ port, ownerToken: 'token-a' }), /without an owner id/i);
-    await assert.rejects(() => startChrome({ port, ownerToken: 'token-a', ownerId: '   ' }), /without an owner id/i);
-    assert.equal(existsSync(pidFileForPort(port)), false);
-    assert.equal(existsSync(stateFileForPort(port)), false);
-    assert.equal(existsSync(portLockDirForPort(port)), false);
-  } finally {
-    if (previousChromeBin === undefined) delete process.env.BROWSER_TOOLS_CHROME_BIN;
-    else process.env.BROWSER_TOOLS_CHROME_BIN = previousChromeBin;
-    if (previousCacheDir === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
-    else process.env.BROWSER_TOOLS_CACHE_DIR = previousCacheDir;
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('chromeLaunchArgs keeps fresh and profile launches separate and marks managed browsers', () => {
-  const fresh = chromeLaunchArgs({ port: 9223, managedToken: 'token-1' });
+test('chromeLaunchArgs requires the selected sandbox and distinguishes fresh and cloned profiles', () => {
+  assert.throws(() => chromeLaunchArgs(), /requires a user data directory/);
+  const fresh = chromeLaunchArgs({ port: 9223, userDataDir: '/fixture/fresh' });
+  const clone = chromeLaunchArgs({ port: 9224, userDataDir: '/fixture/clone', profileName: 'Work Profile' });
   assert.ok(fresh.includes('--remote-debugging-port=9223'));
-  assert.ok(fresh.some((arg) => arg.startsWith('--user-data-dir=')));
-  assert.ok(fresh.includes('--pi-browser-tools-managed=token-1'));
-  assert.equal(fresh.includes('--disable-extensions'), false);
-  assert.ok(fresh.includes('--disable-sync'));
-  assert.equal(fresh.some((arg) => arg.startsWith('--profile-directory=')), false);
-
-  assert.equal(fresh.includes('--headless=new'), false);
-
-  const profiled = chromeLaunchArgs({ port: 9224, profileName: 'Work Profile', managedToken: 'token-2' });
-  assert.ok(profiled.includes('--remote-debugging-port=9224'));
-  assert.ok(profiled.includes(`--user-data-dir=${profileDataDirForPort(9224)}`));
-  assert.ok(profiled.includes('--profile-directory=Work Profile'));
-  assert.ok(profiled.includes('--pi-browser-tools-managed=token-2'));
-  assert.equal(profiled.includes('--disable-extensions'), false);
-  assert.ok(profiled.includes('--disable-sync'));
-  assert.equal(profiled.includes('--headless=new'), false);
+  assert.ok(fresh.includes('--user-data-dir=/fixture/fresh'));
+  assert.ok(clone.includes('--remote-debugging-port=9224'));
+  assert.ok(clone.includes('--user-data-dir=/fixture/clone'));
+  assert.ok(clone.includes('--profile-directory=Work Profile'));
+  assert(!fresh.some((arg) => arg.startsWith('--profile-directory=')));
+  for (const args of [fresh, clone]) {
+    assert.ok(args.includes('--disable-sync'));
+    assert(!args.includes('--disable-extensions'));
+    assert(!args.includes('--headless=new'));
+  }
 });
 
 test('chromeUserAgentForMajor builds a normal Chrome UA without the headless marker', () => {
@@ -685,8 +403,8 @@ test('chromeUserAgentForMajor builds a normal Chrome UA without the headless mar
   assert.equal(chromeUserAgentForMajor('abc'), null);
 });
 
-test('chromeLaunchArgs adds new headless only when requested and stays compatible with safety checks', () => {
-  const headlessArgs = chromeLaunchArgs({ port: 9225, profileName: 'Work Profile', managedToken: 'token-3', headless: true });
+test('chromeLaunchArgs adds new headless only when requested', () => {
+  const headlessArgs = chromeLaunchArgs({ port: 9225, profileName: 'Work Profile', userDataDir: '/fixture/profile', headless: true });
   assert.ok(headlessArgs.includes('--headless=new'));
   // Old --headless is a separate engine that ignores extensions, so it must never appear.
   assert.equal(headlessArgs.includes('--headless'), false);
@@ -695,23 +413,12 @@ test('chromeLaunchArgs adds new headless only when requested and stays compatibl
 
   // When a UA override is supplied (headless launches pass one), it is present browser-wide.
   const ua = chromeUserAgentForMajor(150);
-  const maskedArgs = chromeLaunchArgs({ port: 9226, managedToken: 'token-4', headless: true, userAgent: ua });
+  const maskedArgs = chromeLaunchArgs({ port: 9226, userDataDir: '/fixture/profile', headless: true, userAgent: ua });
   assert.ok(maskedArgs.includes(`--user-agent=${ua}`));
   // A windowed launch supplies no override, so it keeps the real Chrome UA untouched.
-  const windowedArgs = chromeLaunchArgs({ port: 9227, managedToken: 'token-5' });
+  const windowedArgs = chromeLaunchArgs({ port: 9227, userDataDir: '/fixture/profile' });
   assert.equal(windowedArgs.some((arg) => arg.startsWith('--user-agent=')), false);
 
-  // A headless launch must still pass the managed-process safety gate that stop/connect rely on.
-  const state = {
-    managedBy: 'browser-tools',
-    pid: 321,
-    port: 9225,
-    userDataDir: profileDataDirForPort(9225),
-    managedToken: 'token-3',
-    args: headlessArgs,
-  };
-  const managedCommand = `${CHROME_BIN} ${headlessArgs.join(' ')}`;
-  assert.equal(managedChromeCommandSafety({ pid: 321, port: 9225, state, command: managedCommand }).ok, true);
 });
 
 test('googleCookieDeleteSql covers the Google ecosystem without matching lookalikes', () => {
@@ -807,7 +514,7 @@ test('timestampedTmpPath and fileExists support screenshot and artifact behavior
   }
 });
 
-test('auto-allocation skips an occupied port even when it is not a CDP endpoint', async () => {
+test('port probes detect an occupied port even when it is not a CDP endpoint', async () => {
   const tmp = mkdtempSync(join(tmpdir(), 'browser-port-occupancy-test-'));
   const previousCacheDir = process.env.BROWSER_TOOLS_CACHE_DIR;
   const server = createServer((socket) => socket.destroy());
@@ -822,10 +529,6 @@ test('auto-allocation skips an occupied port even when it is not a CDP endpoint'
     const occupiedPort = address.port;
 
     assert.equal(await isPortOccupied(occupiedPort), true);
-    if (occupiedPort >= 65530) return;
-    const selectedPort = await findAvailablePort(occupiedPort, { maxAttempts: 8 });
-    assert.notEqual(selectedPort, occupiedPort);
-    assert.ok(selectedPort > occupiedPort && selectedPort <= occupiedPort + 8);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     if (previousCacheDir === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
@@ -834,17 +537,47 @@ test('auto-allocation skips an occupied port even when it is not a CDP endpoint'
   }
 });
 
-test('DevToolsActivePort ties a ready endpoint to the launched profile', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'browser-devtools-active-port-test-'));
+test('the NSWorkspace helper leaves the event loop responsive and requires an exact PID', { timeout: 5000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bt-workspace-helper-'));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const release = join(root, 'release');
+  writeFileSync(join(root, 'osascript'), `#!/bin/sh
+[ "$1" = -l ] && [ "$2" = JavaScript ] && [ "$4" = '/Fixture Chrome.app' ] && [ "$5" = '--fixture-argument' ] || exit 2
+n=0
+while [ ! -f "$FIXTURE_RELEASE" ]; do
+  [ "$n" -lt 100 ] || exit 3
+  n=$((n + 1))
+  /bin/sleep 0.02
+done
+printf '%s\\n' "$FIXTURE_RESULT"
+`, { mode: 0o700 });
+  const options = { platform: 'darwin', chromeBin: '/Fixture Chrome.app/Contents/MacOS/Chrome', args: ['--fixture-argument'],
+    env: { PATH: root, FIXTURE_RELEASE: release, FIXTURE_RESULT: '12345' } };
+  const result = launchHeadlessChromeApp(options);
+  await new Promise((resolve) => setImmediate(resolve));
+  writeFileSync(release, '');
+  assert.deepEqual(await result, { pid: 12345 });
+  await assert.rejects(launchHeadlessChromeApp({ ...options, env: { ...options.env, FIXTURE_RESULT: '12345 extra' } }), /no process PID was returned/);
+  assert.equal(await launchHeadlessChromeApp({ ...options, chromeBin: '/fixture/chrome' }), null);
+});
+
+test('Chrome readiness preserves the abort reason while a version response is stalled', { timeout: 5000 }, async () => {
+  const request = Promise.withResolvers();
+  const server = createHttpServer((req) => request.resolve(req.url));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const controller = new AbortController();
+  const reason = new Error('test launch cancelled');
   try {
-    writeFileSync(join(tmp, 'DevToolsActivePort'), '9222\n/devtools/browser/managed\n');
-    assert.equal(devToolsActivePortMatches(tmp, 'ws://127.0.0.1:9222/devtools/browser/managed'), true);
-    assert.equal(devToolsActivePortMatches(tmp, 'ws://127.0.0.1:9222/devtools/browser/other'), false);
-    assert.equal(devToolsActivePortMatches(tmp, 'ws://127.0.0.1:9223/devtools/browser/managed'), false);
-    writeFileSync(join(tmp, 'DevToolsActivePort'), '80\n/devtools/browser/default\n');
-    assert.equal(devToolsActivePortMatches(tmp, 'ws://127.0.0.1/devtools/browser/default'), true);
+    const probe = waitForChromeReady(server.address().port, { timeoutMs: 20_000, probeTimeoutMs: 10_000, signal: controller.signal });
+    const rejected = assert.rejects(probe, (error) => error === reason);
+    assert.equal(await request.promise, '/json/version');
+    controller.abort(reason);
+    await rejected;
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    controller.abort(reason);
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
   }
 });
 

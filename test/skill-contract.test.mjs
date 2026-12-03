@@ -7,17 +7,11 @@ import { extname, join, relative } from 'node:path';
 const ROOT = new URL('..', import.meta.url).pathname;
 const PUBLIC_BROWSER_CONTROL_SCRIPTS = [
   'scripts/config.mjs',
-  'scripts/start.mjs',
-  'scripts/status.mjs',
-  'scripts/stop.mjs',
   'scripts/nav.mjs',
   'scripts/eval.mjs',
   'scripts/screenshot.mjs',
-  'scripts/record-gif.mjs',
   'scripts/review-gif.mjs',
-  'scripts/record-har.mjs',
   'scripts/extract-har.mjs',
-  'scripts/record-cdp.mjs',
   'scripts/cdp.mjs',
   'scripts/pick.mjs',
 ];
@@ -29,7 +23,8 @@ const GENERIC_EXTRACTOR_SCRIPTS = [
 // script above. The skill docs describe the CLI form, not the raw script path, so derive the
 // documented contract from the same script list instead of hand-maintaining a second list.
 const scriptToSubcommand = (script) => script.replace('scripts/', '').replace('.mjs', '');
-const CLI_SUBCOMMANDS = [...PUBLIC_BROWSER_CONTROL_SCRIPTS, ...GENERIC_EXTRACTOR_SCRIPTS].map(scriptToSubcommand);
+const CLI_SUBCOMMANDS = [...PUBLIC_BROWSER_CONTROL_SCRIPTS, ...GENERIC_EXTRACTOR_SCRIPTS].map(scriptToSubcommand)
+  .concat('start', 'status', 'stop', 'record-gif', 'record-har', 'record-cdp');
 
 function readRelative(path) {
   return readFileSync(join(ROOT, path), 'utf-8');
@@ -91,7 +86,7 @@ test('GIF recording contract keeps multi-step playback clear and identifiable', 
   assert.match(recorder, /DEFAULT_GIF_POST_ROLL_MS = [1-9]/);
 });
 
-test('network capture contract documents owner protection, raw debugging, optional redaction, and replay safety', () => {
+test('network capture contract documents session routing, raw debugging, optional redaction, and replay safety', () => {
   const skill = readRelative('SKILL.md');
   const browserControl = readRelative('references/browser-control.md');
 
@@ -100,7 +95,8 @@ test('network capture contract documents owner protection, raw debugging, option
     assert.match(documentation, /browser-tools extract-har/);
     assert.match(documentation, /browser-tools record-cdp start/);
     assert.match(documentation, /browser-tools cdp call/);
-    assert.match(documentation, /BROWSER_TOOLS_OWNER_TOKEN/);
+    assert.match(documentation, /BROWSER_TOOLS_SESSION/);
+    assert.doesNotMatch(documentation, /BROWSER_TOOLS_OWNER_TOKEN|--port <reported port>|stop --(?:reap|prune)/);
     assert.match(documentation, /--resource-type/);
     assert.match(documentation, /--event/);
     assert.match(documentation, /--redact/);
@@ -128,11 +124,18 @@ test('resource-helpers.md documents the generic extractor scripts the CLI dispat
   assert.match(resourceHelpers, /Extract article-like visible links and nearby timestamps/);
 });
 
-test('start guidance prefers owner token environment variable over CLI token argument', () => {
-  const startScript = readRelative('scripts/start.mjs');
+test('the installed package has no standalone legacy lifecycle or recorder scripts', () => {
+  for (const script of ['start.mjs', 'status.mjs', 'stop.mjs', 'record-gif.mjs', 'record-cdp.mjs', 'record-har.mjs']) assert.equal(existsSync(join(ROOT, 'scripts', script)), false);
+});
 
-  assert.match(startScript, /export BROWSER_TOOLS_OWNER_TOKEN/);
-  assert.doesNotMatch(startScript, /--owner-token \$\{result\.ownerToken\}/);
+test('published SDK exposes supervised lifecycle and in-process connection helpers', async () => {
+  const sdk = await import('@rezkam/browser-tools');
+  const session = await import('@rezkam/browser-tools/session.mjs');
+  for (const legacy of ['startChrome', 'stopChrome', 'launchChrome', 'reapOrphanedChromes', 'pruneChromeClones', 'acquirePortLock', 'ownerTokenHash']) {
+    assert(!(legacy in sdk), `${legacy} must not expose a parallel lifecycle`);
+  }
+  for (const name of ['connectBrowser', 'withBrowser']) assert.equal(typeof sdk[name], 'function');
+  for (const name of ['startSession', 'stopSession', 'connectSession']) assert.equal(typeof session[name], 'function');
 });
 
 test('Browser Control docs document legacy profile config compatibility', () => {
@@ -222,7 +225,8 @@ test('documented current-tab extractors use uncached lifecycle while reusable re
   const resourceHelpersReference = readRelative('references/resource-helpers.md');
   assert.match(resourceHelper, /readCachedResponse/);
   assert.match(resourceHelper, /writeCachedResponse/);
-  assert.match(resourceHelper, /connectBrowser/);
+  assert.match(resourceHelper, /connectSession/);
+  assert.doesNotMatch(resourceHelper, /connectBrowser|ownerToken/);
   assert.match(resourceHelper, /runCachedBrowserResource/);
   assert.match(resourceHelpersReference, /Current-tab extractors[\s\S]*do not use `BROWSER_QUERY_\*` caching/);
   assert.match(resourceHelpersReference, /`runCachedBrowserResource`[\s\S]*uses `BROWSER_QUERY_\*` caching/);

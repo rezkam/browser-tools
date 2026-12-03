@@ -3,7 +3,6 @@ import {
   hasFlag,
   optionValue,
   parsePositiveIntegerOption,
-  sleep,
 } from './browser-control.mjs';
 import {
   isSensitiveName,
@@ -21,7 +20,7 @@ import {
   writePrivateJson,
 } from './cdp-common.mjs';
 import { parseBoundedNumber } from './gif-recorder.mjs';
-import { createRecordingLifecycle } from './recording-lifecycle.mjs';
+import { createRecordingLifecycle, waitForCaptureDelay } from './recording-lifecycle.mjs';
 
 const { version: BROWSER_TOOLS_VERSION } = createRequire(import.meta.url)('../package.json');
 
@@ -314,12 +313,12 @@ export class HarCollector {
     };
   }
 
-  async waitForDrain({ idleMs = this.options.idleMs, timeoutMs = this.options.drainTimeoutMs } = {}) {
+  async waitForDrain({ idleMs = this.options.idleMs, timeoutMs = this.options.drainTimeoutMs, expediteSignal } = {}) {
     const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
+    while (!expediteSignal?.aborted && Date.now() < deadline) {
       const active = [...this.currentByRequestId.values()].some(requestInFlight);
       if (!active && Date.now() - this.lastActivityAt >= idleMs) return true;
-      await sleep(50);
+      await waitForCaptureDelay(50, expediteSignal);
     }
     return false;
   }
@@ -450,6 +449,7 @@ export async function runHarCapture({
   page,
   options,
   shouldStop,
+  expediteSignal,
   onPhase = () => {},
 }) {
   const collector = new HarCollector(options, {
@@ -498,19 +498,28 @@ export async function runHarCapture({
     await onPhase('recording');
 
     const deadline = Date.now() + options.maxDurationSeconds * 1000;
-    while (lifecycle.phase === 'recording' && !shouldStop() && Date.now() < deadline) await sleep(100);
+    while (lifecycle.phase === 'recording' && !shouldStop() && !expediteSignal?.aborted && Date.now() < deadline) {
+      await waitForCaptureDelay(100, expediteSignal);
+    }
     assertHealthy();
     const reason = shouldStop() ? 'requested' : 'max-duration';
     lifecycle.transition('draining', { reason });
     await onPhase('draining', reason);
-    await collector.waitForDrain();
+    await collector.waitForDrain({ expediteSignal });
     // Freeze the event stream before awaiting body reads, so the final set cannot grow.
     for (const [method, handler] of handlers) session.off(method, handler);
-    await Promise.allSettled([...pending]);
+    const reads = Promise.allSettled([...pending]);
+    if (!expediteSignal) await reads;
+    else if (!expediteSignal.aborted) {
+      const interrupted = Promise.withResolvers();
+      expediteSignal.addEventListener('abort', interrupted.resolve, { once: true });
+      try { await Promise.race([reads, interrupted.promise]); }
+      finally { expediteSignal.removeEventListener('abort', interrupted.resolve); }
+    }
     assertHealthy();
     const har = collector.build();
     lifecycle.transition('completed');
-    return { reason, har, eventCount: collector.entries.length };
+    return { reason: expediteSignal?.aborted ? 'anchor-exited' : reason, har, eventCount: collector.entries.length };
   } catch (error) {
     fail(error);
     throw error;

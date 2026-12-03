@@ -67,6 +67,48 @@ for (const kind of ['cdp', 'har']) {
   });
 }
 
+for (const kind of ['cdp', 'har', 'gif']) {
+  test(`${kind} finalizes captured data when anchor exit interrupts the capture tail`, { timeout: 1000 }, async () => {
+    const controller = new AbortController();
+    const session = new EventEmitter();
+    session.send = async () => {};
+    const common = { session, shouldStop: () => true, expediteSignal: controller.signal,
+      onPhase(phase) { if (['post-wait', 'draining', 'post-roll'].includes(phase)) controller.abort(); } };
+    const result = kind === 'cdp' ? await runCdpEventCapture({ ...common, writeEvent: () => {},
+      options: { ...parseCdpEventCaptureOptions([]), postWaitMs: 5000 } }) : kind === 'har' ? await runHarCapture({ ...common,
+      page: { url: () => 'about:blank', title: async () => 'Fixture' },
+      options: { ...parseHarCaptureOptions([]), idleMs: 5000, drainTimeoutMs: 5000 } }) : await recordGifSession({ ...common,
+      page: { screenshot: async () => Buffer.from('frame') }, preRollMs: 0, postRollMs: 5000,
+      encoderFactory: () => ({ writeFrame: async () => {}, stop: async () => {} }),
+    });
+    assert.equal(result.reason, 'anchor-exited');
+    if (kind === 'gif') assert.equal(result.frameCount, 1);
+    assert.deepEqual(session.eventNames(), []);
+  });
+}
+
+for (const kind of ['cdp', 'har']) {
+  test(`${kind} stops an active capture when its optional waits are interrupted`, { timeout: 1000 }, async () => {
+    const controller = new AbortController();
+    const session = new EventEmitter();
+    session.send = async () => {};
+    const phases = [];
+    const common = { session, shouldStop: () => false, expediteSignal: controller.signal,
+      onPhase(phase) {
+        phases.push(phase);
+        if (phase === 'recording') setImmediate(() => controller.abort());
+      },
+    };
+    const result = kind === 'cdp' ? await runCdpEventCapture({ ...common, writeEvent: () => {},
+      options: { ...parseCdpEventCaptureOptions([]), postWaitMs: 5000 } }) : await runHarCapture({ ...common,
+      page: { url: () => 'about:blank', title: async () => 'Fixture' },
+      options: { ...parseHarCaptureOptions([]), idleMs: 5000, drainTimeoutMs: 5000 } });
+    assert.equal(result.reason, 'anchor-exited');
+    assert.deepEqual(phases, ['recording', kind === 'cdp' ? 'post-wait' : 'draining']);
+    assert.deepEqual(session.eventNames(), []);
+  });
+}
+
 test('CDP writer failure is captured by the owner rather than escaping an event callback', async () => {
   const session = new EventEmitter();
   session.send = async () => {};

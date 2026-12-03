@@ -6,31 +6,33 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { startChrome, stopChrome, connectBrowser } from '../../scripts/browser-control.mjs';
+import { startSession, stopSession, connectSession } from '../../scripts/session.mjs';
+import { supervisorRequest, supervisorSocketPath } from '../../scripts/supervisor-ipc.mjs';
 import { capturePage, pngSize, withViewport } from '../../scripts/viewport.mjs';
+import { guardBrowserProcesses } from '../helpers/browser-reaper.mjs';
 
 const BIN = fileURLToPath(new URL('../../bin/browser-tools.mjs', import.meta.url));
 const PAGE = '<meta name="viewport" content="width=device-width"><style>body{margin:0}table{width:100%}</style>'
   + '<table id="t" border="1"><tr><td>a</td><td>b</td></tr></table><div style="height:2000px"></div>'
   + '<script>window.widthAtLoad = innerWidth</script>';
 
-test('a requested screen size reaches the screenshot and the page, and does not outlive the command', { timeout: 120000 }, async () => {
+test('a requested screen size reaches the screenshot and the page, and does not outlive the command', { timeout: 120000 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'bt-viewport-'));
+  guardBrowserProcesses(t, root, { stateRoots: ['cache'] });
   const oldCache = process.env.BROWSER_TOOLS_CACHE_DIR;
-  const oldArtifacts = process.env.BROWSER_TOOLS_ARTIFACT_DIR;
   process.env.BROWSER_TOOLS_CACHE_DIR = join(root, 'cache');
-  process.env.BROWSER_TOOLS_ARTIFACT_DIR = join(root, 'artifacts');
+  const socket = supervisorSocketPath();
   const server = createServer((request, response) => { response.setHeader('content-type', 'text/html'); response.end(PAGE); });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = 'http://127.0.0.1:' + server.address().port;
   let started;
+  let browser;
   try {
-    started = await startChrome({ port: 19460, autoAllocatePort: true, headless: true, ownerId: 'viewport-test' });
-    const { port, ownerToken } = started;
+    started = await startSession({ headless: true });
     // The fixture server shares this process, so a blocking child would starve the page it loads.
     const cli = (...args) => new Promise(resolve => {
-      execFile(process.execPath, [BIN, ...args, '--port', String(port)], {
-        encoding: 'utf-8', timeout: 30000, env: { ...process.env, BROWSER_TOOLS_OWNER_TOKEN: ownerToken },
+      execFile(process.execPath, [BIN, ...args, '--session', started.id], {
+        encoding: 'utf-8', timeout: 30000, env: { ...process.env, BROWSER_TOOLS_LEGACY: '', BROWSER_TOOLS_OWNER_TOKEN: '' },
       }, (error, stdout, stderr) => resolve({ status: error ? error.code ?? null : 0, stdout: stdout.trim(), stderr: stderr.trim() }));
     });
     const shot = async (...args) => {
@@ -38,7 +40,7 @@ test('a requested screen size reaches the screenshot and the page, and does not 
       assert.equal(result.status, 0, result.stderr);
       return pngSize(readFileSync(result.stdout.split('\n').at(-1)));
     };
-    const browser = await connectBrowser(port, { ownerToken });
+    browser = await connectSession(started.id);
     const others = await browser.pages();
     const page = await browser.newPage({ background: true });
     await page.goto(url);
@@ -47,7 +49,7 @@ test('a requested screen size reaches the screenshot and the page, and does not 
     assert.equal(await page.evaluate(() => document.visibilityState), 'hidden');
     const element = pngSize(await Promise.race([
       capturePage(page, { selector: '#t' }),
-      new Promise((resolve, reject) => setTimeout(reject, 10000, new Error('element capture did not finish on a hidden tab'))),
+      new Promise((resolve, reject) => setTimeout(reject, 10000, new Error('element capture did not finish on a hidden tab')).unref()),
     ]));
     // The table spans the desktop page, give or take a scrollbar.
     const pageWidth = await page.evaluate(() => innerWidth);
@@ -66,8 +68,13 @@ test('a requested screen size reaches the screenshot and the page, and does not 
     assert.equal(await page.evaluate(() => document.visibilityState), 'hidden');
     // Leave the fixture as the only tab, so it is the active tab for the commands below.
     for (const other of others) await other.close();
-    browser.disconnect();
-    const run = async (...args) => (await cli(...args)).stdout;
+    await browser.disconnect();
+    browser = null;
+    const run = async (...args) => {
+      const result = await cli(...args);
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout;
+    };
 
     const desktop = Number(await run('eval', 'innerWidth'));
     assert.ok(desktop > 375, `desktop width ${desktop}`);
@@ -112,12 +119,15 @@ test('a requested screen size reaches the screenshot and the page, and does not 
       assert.match(result.stderr, /--viewport|--scale/, bad.join(' '));
     }
   } finally {
-    if (started) stopChrome({ port: started.port, ownerToken: started.ownerToken, clean: true });
-    await new Promise(resolve => server.close(resolve));
-    if (oldCache === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
-    else process.env.BROWSER_TOOLS_CACHE_DIR = oldCache;
-    if (oldArtifacts === undefined) delete process.env.BROWSER_TOOLS_ARTIFACT_DIR;
-    else process.env.BROWSER_TOOLS_ARTIFACT_DIR = oldArtifacts;
-    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    try {
+      await browser?.disconnect();
+      if (started) await stopSession(started.id);
+      await supervisorRequest(socket, 'daemon.stop').catch((error) => { if (error.code !== 'ENOENT') throw error; });
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+      if (oldCache === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
+      else process.env.BROWSER_TOOLS_CACHE_DIR = oldCache;
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
   }
 });

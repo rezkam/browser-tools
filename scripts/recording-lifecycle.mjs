@@ -1,3 +1,11 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
+// Anchor expiry wakes optional waits without treating it as a capture failure.
+export async function waitForCaptureDelay(ms, signal) {
+  try { await delay(ms, undefined, { signal }); }
+  catch (error) { if (!signal?.aborted || error.name !== 'AbortError') throw error; }
+}
+
 // Each recording owns its phase. The legacy status field is a projection, never another state.
 const PATHS = {
   gif: ['starting', 'pre-roll', 'recording', 'post-roll', 'completed'],

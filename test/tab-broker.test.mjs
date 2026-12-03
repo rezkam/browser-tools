@@ -1,25 +1,59 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer-core';
 import { browserToolsChromeBin, connectLeasedTab } from '../scripts/browser-control.mjs';
-import { leaseTab, serveTabs } from '../scripts/tab-broker.mjs';
+import { leaseTab, serveTabs, serveTabTransport } from '../scripts/tab-broker.mjs';
+import { createChromeManager } from '../scripts/supervisor-chrome.mjs';
+import { createSupervisorPool } from '../scripts/supervisor-pool.mjs';
+import { createSupervisor } from '../scripts/supervisor.mjs';
+import { chromeSessionEnv, supervisorRequest, supervisorSocketPath } from '../scripts/supervisor-ipc.mjs';
 
 const chromeBin = process.env.BROWSER_TOOLS_CHROME_BIN || browserToolsChromeBin();
 const skip = existsSync(chromeBin) ? false : `no Chrome at ${chromeBin}; set BROWSER_TOOLS_CHROME_BIN`;
-const chromeArgs = process.platform === 'linux' ? ['--no-sandbox'] : [];
-
-async function broker(t, options = {}) {
+async function broker(t, { sampleSeconds, ...options } = {}) {
+  const root = realpathSync(mkdtempSync(join(process.platform === 'linux' ? homedir() : tmpdir(), 'bt-pool-test-')));
+  const supervisor = createSupervisor();
+  const chrome = await createChromeManager({ root, supervisor });
+  t.after(async () => {
+    await supervisor.shutdown();
+    await chrome.close();
+    rmSync(root, { force: true, recursive: true });
+  });
   const lines = [];
-  const served = await serveTabs({ chromeBin, chromeArgs, headless: true, log: (line) => lines.push(line), ...options });
-  t.after(() => served.close());
-  served.lines = lines;
-  return served;
+  const pool = createSupervisorPool({ supervisor, chrome, sampleSeconds, log: (line) => lines.push(line) });
+  const { id, url } = await pool.serve({ headless: true, env: chromeSessionEnv(), ...options }, new AbortController().signal);
+  return { url, lines, get cdpPort() { return pool.cdpPort; }, close: () => pool.stop(id) };
 }
+
+test('public broker SDK registers with the shared daemon without launching until a lease', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bt-pool-sdk-'));
+  const previous = process.env.BROWSER_TOOLS_CACHE_DIR;
+  process.env.BROWSER_TOOLS_CACHE_DIR = root;
+  const socket = supervisorSocketPath();
+  t.after(async () => {
+    try { await supervisorRequest(socket, 'daemon.stop').catch((error) => { if (error.code !== 'ENOENT') throw error; }); }
+    finally {
+      if (previous === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
+      else process.env.BROWSER_TOOLS_CACHE_DIR = previous;
+      rmSync(root, { force: true, recursive: true });
+    }
+  });
+  const served = await serveTabs({ headless: true });
+  try {
+    const status = await supervisorRequest(socket, 'daemon.status');
+    assert.deepEqual(status.pool, { tabs: 0, waiting: 0, running: false });
+    assert.deepEqual(status.sessions.flatMap(({ resources }) => resources.map(({ kind }) => kind)), ['pool']);
+    await assert.rejects(serveTabs({ headless: true }), /pool capacity reached/);
+  } finally { await served.close(); await served.closed; }
+  assert.equal((await supervisorRequest(socket, 'daemon.status')).pool, null);
+});
 
 const leasedPage = connectLeasedTab;
 
@@ -28,7 +62,7 @@ function settled(promise) {
 }
 
 test('failed Chrome spawn rejects the lease, permits retry, and can shut down', { timeout: 3000 }, async (t) => {
-  const served = await serveTabs({ chromeBin: '/nonexistent/fixture-chrome', log: () => {} });
+  const served = await serveTabTransport({ launchManagedChrome: () => { throw new Error('fixture launch ENOENT'); }, log: () => {} });
   t.after(() => served.close());
   await assert.rejects(leaseTab(served.url), /ENOENT/);
   await assert.rejects(leaseTab(served.url), /ENOENT/);
@@ -138,8 +172,8 @@ test('the broker reports Chrome memory and its tabs', { skip: skip || (process.p
   assert.ok(sample.processes > 1);
 });
 
-test('the broker stops its Chrome when closed', { skip }, async () => {
-  const served = await serveTabs({ chromeBin, chromeArgs, headless: true, log: () => {} });
+test('the broker stops its Chrome when closed', { skip }, async (t) => {
+  const served = await broker(t);
   const lease = await leaseTab(served.url, { client: 'last' });
   lease.release();
   const port = served.cdpPort;
@@ -152,20 +186,6 @@ test('the broker stops its Chrome when closed', { skip }, async () => {
     socket.on('error', () => resolve(false));
   });
   assert.equal(reachable, false);
-});
-
-test('browser-tools serve stops itself and its Chrome when its parent goes away', { skip }, async () => {
-  const bin = fileURLToPath(new URL('../bin/browser-tools.mjs', import.meta.url));
-  const args = ['serve', '--headless', '--until-stdin-closes', ...chromeArgs.flatMap((arg) => ['--chrome-arg', arg])];
-  const child = spawn(process.execPath, [bin, ...args], { env: { ...process.env, BROWSER_TOOLS_CHROME_BIN: chromeBin } });
-  const { url } = JSON.parse(await new Promise((resolve) => child.stdout.once('data', (chunk) => resolve(String(chunk)))));
-  const lease = await leaseTab(url, { client: 'cli' });
-  const browser = await puppeteer.connect({ browserWSEndpoint: lease.cdpUrl });
-  const disconnected = new Promise((resolve) => browser.once('disconnected', resolve));
-  child.stdin.end();
-  await disconnected;
-  assert.equal(await lease.ended, 'closed');
-  await new Promise((resolve) => child.once('exit', resolve));
 });
 
 test('with a proxy, WebRTC cannot send UDP around it', { skip }, async (t) => {

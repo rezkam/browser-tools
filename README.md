@@ -1,13 +1,13 @@
 # @rezkam/browser-tools
 
-Managed Chrome automation with isolated profiles and owner-protected sessions. Connections use the pinned Rebrowser Puppeteer backend to reduce library-specific automation signals; this does not guarantee undetectability or provider access. Browser Tools can drive pages, inspect the DOM, capture visual and network evidence, and extract page content without connecting to or stopping your main Chrome.
+Managed Chrome automation with isolated profiles and supervised sessions. Connections use the pinned Rebrowser Puppeteer backend to reduce library-specific automation signals; this does not guarantee undetectability or provider access. Browser Tools can drive pages, inspect the DOM, capture visual and network evidence, and extract page content without connecting to or stopping your main Chrome.
 
 This repository provides both the `browser-tools` skill and the `@rezkam/browser-tools` npm package. The skill uses the same CLI that the package installs.
 
 ## Features
 
 - **Isolated browser sessions:** launch windowed or headless Chrome with a fresh profile or a copied Chrome profile, including existing site sessions and extensions.
-- **Safe lifecycle management:** every managed browser has an owner token. Browser Tools verifies process identity before connecting or stopping, limits concurrent browsers, and automatically reclaims old sessions after their recorded launcher exits.
+- **Managed lifecycle:** one supervisor tracks browser sessions and pooled Chrome, verifies process identity before stopping, and reclaims idle browsers.
 - **Page control and inspection:** navigate tabs, evaluate asynchronous JavaScript, take viewport or full-page screenshots, and interactively pick single or multiple DOM elements.
 - **Page extraction:** collect article-like links and nearby timestamps, or extract readable article text from the active tab.
 - **Visual evidence:** record an active-tab interaction as a GIF, then generate a sampled contact sheet and JSON metadata for review.
@@ -56,13 +56,13 @@ Local verification covers sandboxed Linux ARM64 Chromium navigation, eval, scree
 
 ```bash
 browser-tools start --headless
-export BROWSER_TOOLS_OWNER_TOKEN="<owner token from start output>"
+export BROWSER_TOOLS_SESSION="<id from start output>"
 
-browser-tools nav https://example.com --port <reported port>
-browser-tools eval 'document.title' --port <reported port>
-browser-tools screenshot --full --port <reported port>
+browser-tools nav https://example.com
+browser-tools eval 'document.title'
+browser-tools screenshot --full
 
-browser-tools stop --clean --port <reported port>
+browser-tools stop --clean
 ```
 
 Use `--profile "<profile or alias>"` when an existing login is needed, `--sync` to refresh the copied profile, or `--task <task>` to use configured task profiles.
@@ -71,7 +71,7 @@ Use `--profile "<profile or alias>"` when an existing login is needed, `--sync` 
 
 | Area | Commands | What they do |
 | --- | --- | --- |
-| Browser lifecycle | `start`, `status`, `stop` | Launch, inspect, stop, clean, reap, and prune managed Chrome sessions |
+| Browser lifecycle | `start`, `status`, `stop`, `gc` | Launch, inspect and stop Chrome sessions; prune expired local data |
 | Extensions | `extensions load`, `extensions update` | Load trusted unpacked extensions or reload updated files while retaining identity and settings |
 | Profile configuration | `config` | Discover profiles, list active profiles, and manage task-to-profile mappings |
 | Page control | `nav`, `eval`, `screenshot` | Navigate the active tab or a new background tab, run page JavaScript, and capture PNG screenshots of the viewport, the full page, or one element, optionally at a set screen size |
@@ -87,14 +87,17 @@ Run `browser-tools --help` for the command list. Commands with detailed option r
 ## Safety model
 
 - Managed Chrome always uses a separate user data directory. Copied profiles are snapshots and never run against the live Chrome profile.
-- Commands that connect to Chrome or stop an owned browser require the owner token printed by `start`. The token protects browser control, recordings, network capture, CDP access, and shutdown.
+- Select a session explicitly with `--session <id>` or `BROWSER_TOOLS_SESSION`. The supervisor socket is private to the OS user; session IDs are selectors, not a security boundary.
 - Google identity data is removed from copied profiles by default to protect the source session. `--include-google` is an explicit opt-in for Google-backed workflows.
-- Starting without an explicit port can reuse a browser already owned by the caller or allocate another available port. The default concurrent browser limit is five.
-- A managed browser older than two hours becomes reclaimable after its recorded launcher exits. The next start reaps it before enforcing the concurrency limit, while browsers with live launchers remain protected regardless of age.
+- The supervisor chooses internal debugging ports and counts pooled and dedicated Chrome against a shared cap. The daemon reads `BROWSER_TOOLS_MAX_BROWSERS` or `browser.maxBrowsers` at startup (default: 5). After a cap reduction, it re-adopts verified browsers but refuses new launches until capacity is available. `daemon status` reports the limits, and `stop --all` closes all sessions. The global stop cannot be combined with a positional session ID, `--session`, `--browser`, or `--clean`. The legacy `stop --status` spelling routes to `status` and cannot be combined with `--all` or `--clean`. Use `status --stream` for a global NDJSON snapshot: one `{"session": ...}` line per session, followed by `{"count": N}`. Treat output without the final count as incomplete. Like global `status`, it does not refresh session idle timers.
+- `start` returns a session `id` and a `browserId`. Repeated CLI starts under the same inferred anchor add browsers to that session, and `start --session <id>` joins it explicitly. Page commands default to the most recently launched browser; use `--browser <browserId>` to select another in the same session. `stop --browser <browserId>` stops only that browser, while `stop` ends the session. SDK equivalents are `startSession({ sessionId })`, `connectSession(sessionId, { browserId })`, and `stopSession(sessionId, { browserId })`.
+- If a dedicated Chrome exits unexpectedly, the supervisor retires that browser and releases its slot even when the anchor is still alive. Other browsers in the session remain available. Reusable profile clones are retained.
+- Headless sessions default to a 15-minute idle timeout and refuse to launch if Chrome's version cannot be determined. Headed sessions with a live anchor have no idle timeout by default. Use `start --idle <seconds>` to override the idle timeout. The CLI normally anchors sessions to a supervising process and reuses the one matching session for subsequent commands. Set `start --anchor-pid <pid>` to choose an anchor explicitly. If no suitable ancestor is found or an anchor has multiple sessions, select one with `--session <id>` or `BROWSER_TOOLS_SESSION`. A dedicated session without a verifiable anchor has a two-hour lifetime backstop, even if active. A confirmed anchor exit still triggers immediate cleanup on the next sweep.
+- SDK lifecycle calls use `startSession` and `stopSession` from `@rezkam/browser-tools/session.mjs`. Replace legacy `startChrome` and `stopChrome` calls with these methods and pass a session ID, not a port or owner token. `connectBrowser` and `withBrowser` still provide an in-process browser connection.
 - HAR files, extracted recipes, raw CDP events, and GIF review artifacts are written as private local files. Network and protocol output preserves exact evidence by default, with `--redact` available when sensitive values are not needed.
 - `extract-har` only describes captured requests. It does not execute or replay them. Known direct CDP methods that bypass managed-browser lifecycle controls are blocked.
 
-Browser Tools stores local configuration under `~/.agents/browser-tools` and managed profiles under `~/.cache/pi-browser-tools`. Timestamped artifacts such as screenshots default to the system temporary directory, while derived outputs such as HAR recipes and GIF reviews stay beside their input files. The documented `BROWSER_TOOLS_*` environment variables override configurable locations.
+Browser Tools stores local configuration under `~/.agents/browser-tools`. The supervisor stores profiles and default screenshots under its state root, which can be overridden with `BROWSER_TOOLS_CACHE_DIR`. Derived outputs such as HAR recipes and GIF reviews stay beside their input files.
 
 For detailed ownership rules, profile behavior, capture filters, and command options, see the repository's [SKILL.md](https://github.com/rezkam/browser-tools/blob/main/SKILL.md) and [Browser Control reference](https://github.com/rezkam/browser-tools/blob/main/references/browser-control.md).
 
@@ -115,19 +118,22 @@ browser-tools extensions load /absolute/path/to/extension --port <reported-port>
 browser-tools extensions update /absolute/path/to/extension --port <reported-port>
 ```
 
-Both commands require the owner's token. Updates reload without uninstalling, retaining the extension ID and settings; use the same directory or a manifest with a stable key. Changing an extension's key changes its identity. Extension-debugging permissions are fixed at launch, explicit, and part of browser reuse checks. Do not load untrusted extensions: they can access site data in the managed profile.
+Both commands require a supervised session with extension debugging enabled. Updates reload without uninstalling, retaining the extension ID and settings; use the same directory or a manifest with a stable key. Changing an extension's key changes its identity. Extension-debugging permissions are fixed at launch, explicit, and part of browser reuse checks. Do not load untrusted extensions: they can access site data in the managed profile.
 
 Browser Tools does not download extensions or silently enable their online updaters. The caller owns trusted downloads, signature/digest validation, rule freshness and application-specific configuration. Applications should retain their existing verified download and configuration workflow and check the active network rules. A loaded worker alone does not prove provider rules are enabled.
 
 ## Programmatic use
 
 ```js
-import { activePage, connectBrowser, startChrome, stopChrome, withBrowser } from '@rezkam/browser-tools';
+import { activePage, connectBrowser, withBrowser } from '@rezkam/browser-tools';
+import { startSession, stopSession } from '@rezkam/browser-tools/session.mjs';
 import { runBrowserResource } from '@rezkam/browser-tools/resource-helper.mjs';
 import { loadManagedExtension } from '@rezkam/browser-tools/extensions.mjs';
 ```
 
-For extensions, use `startChrome({ extensionDebugging: true, ...options })`, then `loadManagedExtension({ directory, port, ownerToken })`. Applications that already configure their extension may instead call `browser.installExtension(directory)` on an owned connection.
+`connectBrowser(sessionId, { browserId })` and `withBrowser(sessionId, callback, { browserId })` use the supervisor. They no longer accept a port or owner token.
+
+For extensions, use `startSession({ extensionDebugging: true, ...options })`, then `loadManagedExtension({ directory, sessionId, browserId })`. Only load trusted local extensions. The resource helpers likewise accept `sessionId` and optional `browserId` instead of port and owner-token options.
 
 The root package export and `@rezkam/browser-tools/browser-control.mjs` both expose the browser lifecycle and connection module. The resource helper export provides the shared lifecycle for generic extractors.
 

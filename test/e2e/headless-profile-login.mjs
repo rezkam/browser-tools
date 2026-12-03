@@ -22,14 +22,11 @@
 
 import {
   activePage,
-  connectBrowser,
-  generateOwnerToken,
   hasFlag,
   requiredOptionValue,
   sleep,
-  startChrome,
-  stopChrome,
 } from '../../scripts/browser-control.mjs';
+import { startSession, stopSession, connectSession } from '../../scripts/session.mjs';
 
 const args = process.argv.slice(2);
 const profileName = requiredOptionValue(args, '--profile', 'Default');
@@ -53,28 +50,24 @@ if (!confirmed) {
   process.exit(0);
 }
 
-const ownerToken = generateOwnerToken();
-let port = null;
+let started;
 let browser = null;
 let verdict = 'inconclusive';
 let landedHost = '';
 
 try {
   log(`⟳ Starting ${headless ? 'headless ' : ''}Chrome from profile "${profileName}" with a fresh profile sync...`);
-  const started = await startChrome({
+  started = await startSession({
     profileName,
     forceProfileSync: true,
     headless,
-    autoAllocatePort: true,
-    ownerToken,
     // This check exists to verify a Google-signed-in clone, so it must keep the Google identity;
     // the default sync strips it, which would make the sign-in check always fail.
     includeGoogle: true,
   });
-  port = started.port;
-  log(`✓ Chrome ready on :${port}${started.headless ? ' (headless)' : ''}`);
+  log(`✓ Chrome ready in supervised session ${started.id}`);
 
-  browser = await connectBrowser(port, { ownerToken });
+  browser = await connectSession(started.id, { browserId: started.browserId });
   const page = await activePage(browser);
   await page.goto(LOGIN_PROBE_URL, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
   // Let any client-side auth redirect settle before reading the final location.
@@ -104,10 +97,18 @@ try {
   log(`✗ ${error.message}`);
   verdict = 'error';
 } finally {
-  if (browser) browser.disconnect();
-  if (port !== null) {
-    const stopped = stopChrome({ port, clean: true, ownerToken });
-    log(stopped.cleaned ? '✓ Stopped and cleaned up the clone' : `stop status: ${stopped.status}`);
+  try {
+    await browser?.disconnect();
+  } finally {
+    if (started) {
+      try {
+        await stopSession(started.id, { browserId: started.browserId, clean: true });
+        log('✓ Stopped and cleaned up the clone');
+      } catch (error) {
+        log(`✗ Shutdown failed: ${error.message}`);
+        verdict = 'error';
+      }
+    }
   }
 }
 

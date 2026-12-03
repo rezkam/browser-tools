@@ -1,42 +1,51 @@
 #!/usr/bin/env node
-/**
- * Serves tabs of one shared Chrome to every client that leases one (see tab-broker.mjs).
- *
- * Usage: serve.mjs [--max-tabs <n>] [--tab-seconds <n>] [--headless] [--proxy-server <url>]
- *                  [--chrome-arg <arg>]... [--port <n>] [--until-stdin-closes]
- *
- * Prints {"url": ...} on stdout once it listens, and one JSON log line per event on stderr.
- */
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { serveTabs } from './tab-broker.mjs';
 
-import { browserToolsChromeBin, hasFlag, parsePositiveIntegerOption, requiredOptionValue } from './browser-control.mjs';
-import { DEFAULT_MAX_TABS, DEFAULT_TAB_SECONDS, serveTabs } from './tab-broker.mjs';
-
-const args = process.argv.slice(2);
-const chromeArgs = args.flatMap((arg, index) => (args[index - 1] === '--chrome-arg' ? [arg] : []));
-
-const served = await serveTabs({
-  chromeBin: browserToolsChromeBin(),
-  chromeArgs,
-  headless: hasFlag(args, '--headless'),
-  proxyServer: requiredOptionValue(args, '--proxy-server'),
-  maxTabs: parsePositiveIntegerOption(args, '--max-tabs', DEFAULT_MAX_TABS),
-  tabSeconds: parsePositiveIntegerOption(args, '--tab-seconds', DEFAULT_TAB_SECONDS),
-  port: parsePositiveIntegerOption(args, '--port', 0),
-});
-process.stdout.write(`${JSON.stringify({ url: served.url })}\n`);
-
-function stop() {
-  // The served instance owns idempotent shutdown, not a second CLI-local stopping flag.
-  void served.close().then(() => process.exit(0), (error) => {
-    console.error(error.message);
-    process.exit(1);
+export async function runServe(args) {
+  const { values } = parseArgs({ args, options: {
+    headless: { type: 'boolean' }, 'proxy-server': { type: 'string' }, 'max-tabs': { type: 'string' },
+    'tab-seconds': { type: 'string' }, port: { type: 'string' }, 'until-stdin-closes': { type: 'boolean' },
+  } });
+  const number = (name) => {
+    if (values[name] === undefined) return undefined;
+    if (!/^\d+$/.test(values[name])) throw new Error(`Invalid --${name}`);
+    return Number(values[name]);
+  };
+  const broker = await serveTabs({
+    headless: Boolean(values.headless), proxyServer: values['proxy-server'],
+    maxTabs: number('max-tabs'), tabSeconds: number('tab-seconds'), port: number('port'),
   });
+  const done = Promise.withResolvers();
+  let stopping;
+  const stop = () => {
+    stopping ??= broker.close();
+    stopping.then(done.resolve, done.reject);
+  };
+  void broker.closed.then(() => { if (!stopping) done.resolve(); });
+  process.on('SIGTERM', stop);
+  process.on('SIGINT', stop);
+  if (values['until-stdin-closes']) {
+    process.stdin.on('end', stop);
+    process.stdin.on('close', stop);
+    process.stdin.resume();
+  }
+  console.log(JSON.stringify({ url: broker.url }));
+  try { await done.promise; }
+  finally {
+    process.off('SIGTERM', stop);
+    process.off('SIGINT', stop);
+    if (values['until-stdin-closes']) {
+      process.stdin.off('end', stop);
+      process.stdin.off('close', stop);
+      process.stdin.pause();
+    }
+  }
 }
-process.on('SIGTERM', stop);
-process.on('SIGINT', stop);
-// A parent that holds our stdin and dies, even by SIGKILL, closes it, so the browser goes with it.
-if (hasFlag(args, '--until-stdin-closes')) {
-  process.stdin.on('end', stop);
-  process.stdin.on('close', stop);
-  process.stdin.resume();
+
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try { await runServe(process.argv.slice(2)); }
+  catch (error) { console.error(error.message); process.exitCode = 1; }
 }

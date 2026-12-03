@@ -6,8 +6,6 @@
  *
  * Usage:
  *   scripts/pick.mjs "Click the price element"
- *   scripts/pick.mjs --port 9223 "Select the nav links"
- *   scripts/pick.mjs --owner-token "$BROWSER_TOOLS_OWNER_TOKEN" "Select the nav links"
  *
  * Controls in the browser:
  *   Click: select single element and finish
@@ -18,30 +16,29 @@
 
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { activePage, parseOwnerToken, parsePort, stripBrowserSessionArgs, withBrowser } from './browser-control.mjs';
+import { activePage } from './browser-control.mjs';
+import { withCliSession } from './session.mjs';
 
 if (isDirectExecution()) await main();
 
 async function main() {
   const args = process.argv.slice(2);
-  const port = parsePort(args);
-  const ownerToken = parseOwnerToken(args);
-  const message = stripBrowserSessionArgs(args).join(' ');
+  const message = args.join(' ');
 
   if (!message) {
-    console.log("Usage: pick.js [--port <n>] '<instruction>'");
+    console.log("Usage: browser-tools pick [--session <id>] '<instruction>'");
     console.log('  ./pick.js "Click the submit button"');
     process.exit(1);
   }
 
-  await withBrowser(port, async (browser) => {
+  await withCliSession(async (browser) => {
     const page = await activePage(browser);
 
     await page.evaluate(installPicker);
 
     const result = await page.evaluate((msg) => window.pick(msg), message);
     printResult(result);
-  }, { ownerToken });
+  });
 }
 
 function isDirectExecution() {

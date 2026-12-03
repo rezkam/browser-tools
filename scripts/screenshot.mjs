@@ -13,27 +13,30 @@
  */
 
 import { writeFileSync } from 'node:fs';
-import { activePage, hasFlag, parseOwnerToken, parsePort, requiredOptionValue, timestampedTmpPath, withBrowser } from './browser-control.mjs';
+import { resolve } from 'node:path';
+import { newScreenshotPath } from './supervisor-artifacts.mjs';
+import { supervisorStateRoot } from './supervisor-ipc.mjs';
+import { activePage, hasFlag, requiredOptionValue } from './browser-control.mjs';
+import { withCliSession } from './session.mjs';
 import { capturePage, parseViewport, pngSize } from './viewport.mjs';
 
 try {
   const args = process.argv.slice(2);
-  const port = parsePort(args);
-  const ownerToken = parseOwnerToken(args);
   const fullPage = hasFlag(args, '--full');
   const selector = requiredOptionValue(args, '--selector', null);
   const viewport = parseViewport(args);
+  const output = requiredOptionValue(args, '--output');
   if (fullPage && selector) throw new Error('Use only one of --full or --selector');
 
-  await withBrowser(port, async (browser) => {
+  await withCliSession(async (browser) => {
     const page = await activePage(browser);
-    const filepath = timestampedTmpPath('browser-screenshot', 'png');
+    const filepath = output ? resolve(output) : newScreenshotPath(supervisorStateRoot());
     const image = await capturePage(page, { viewport, fullPage, selector });
-    writeFileSync(filepath, image);
+    writeFileSync(filepath, image, { mode: 0o600, flag: 'wx' });
     const { width, height } = pngSize(image);
     console.error(`${width}x${height} px`);
     console.log(filepath);
-  }, { ownerToken });
+  });
 } catch (error) {
   console.error(`✗ ${error.message}`);
   process.exitCode = 1;

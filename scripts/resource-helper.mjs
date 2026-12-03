@@ -1,5 +1,5 @@
 import { writeFileSync } from 'node:fs';
-import { DEFAULT_PORT, connectBrowser } from './browser-control.mjs';
+import { connectCliSession, connectSession } from './session.mjs';
 import { readCachedResponse, writeCachedResponse } from './browser-query-cache.mjs';
 
 export function writeResourceOutput({ output, outFile = null, metadata = null }) {
@@ -57,8 +57,10 @@ export async function closeResourcePage(page) {
   if (!isClosed && typeof page.close === 'function') await page.close().catch(() => {});
 }
 
-function connectOptionsForOwner(ownerToken) {
-  return ownerToken === undefined ? {} : { ownerToken };
+function connectResource(sessionId, { browserId }) {
+  if (sessionId === undefined && browserId === undefined) return connectCliSession();
+  if (!sessionId) throw new Error('A browser selector requires a session ID');
+  return connectSession(sessionId, { browserId });
 }
 
 function normalizePageResult(pageResult, closePage) {
@@ -72,16 +74,16 @@ function normalizePageResult(pageResult, closePage) {
 }
 
 export async function runBrowserResource({
-  port = DEFAULT_PORT,
-  ownerToken = undefined,
-  connect = connectBrowser,
+  sessionId,
+  browserId,
+  connect = connectResource,
   getPage = null,
   closePage = false,
   run,
 } = {}) {
   if (typeof run !== 'function') throw new Error('Missing Resource Helper run function');
 
-  const browser = await connect(port, connectOptionsForOwner(ownerToken));
+  const browser = await connect(sessionId, { browserId });
   try {
     const resource = normalizePageResult(getPage ? await getPage(browser) : null, closePage);
     try {
@@ -90,7 +92,7 @@ export async function runBrowserResource({
       if (resource.ownership === 'owned') await closeResourcePage(resource.page);
     }
   } finally {
-    if (browser && typeof browser.disconnect === 'function') browser.disconnect();
+    await browser?.disconnect?.();
   }
 }
 
@@ -98,9 +100,9 @@ export async function runCachedBrowserResource({
   tool,
   cacheInput,
   outFile = null,
-  port = DEFAULT_PORT,
-  ownerToken = undefined,
-  connect = connectBrowser,
+  sessionId,
+  browserId,
+  connect = connectResource,
   getPage = newBackgroundPage,
   closePage = true,
   run,
@@ -112,8 +114,8 @@ export async function runCachedBrowserResource({
   if (typeof run !== 'function') throw new Error('Missing Resource Helper run function');
 
   return runBrowserResource({
-    port,
-    ownerToken,
+    sessionId,
+    browserId,
     connect,
     getPage,
     closePage,

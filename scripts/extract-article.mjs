@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
  * Extract full article text from the current tab.
- * Usage: ./extract-article.js [--port 9222] [--owner-token token] [--chars 6000]
+ * Usage: browser-tools extract-article [--session <id>] [--chars 6000]
  */
-import { activePage, parseOwnerToken, parsePort, parsePositiveIntegerOption } from './browser-control.mjs';
+import { activePage, parsePositiveIntegerOption } from './browser-control.mjs';
+import { connectCliSession } from './session.mjs';
 import { runBrowserResource } from './resource-helper.mjs';
 
 const args = process.argv.slice(2);
@@ -14,12 +15,8 @@ try {
   console.error(error.message);
   process.exit(1);
 }
-const port = parsePort(args);
-const ownerToken = parseOwnerToken(args);
-
 await runBrowserResource({
-  port,
-  ownerToken,
+  connect: connectCliSession,
   getPage: activePage,
   run: async ({ page }) => {
     // Wait for content to settle

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createTabPool } from '../scripts/tab-pool.mjs';
 
 function deferred() {
@@ -70,6 +71,23 @@ function pool(t, launchChrome, maxTabs = 1) {
   t.after(() => owner.close());
   return { owner, logs, add() { const response = new Response(); owner.add(response, 'fixture'); return response; } };
 }
+
+test('pool Chrome retires only after its last tab is released and the idle timeout elapses', { timeout: 5000 }, async (t) => {
+  const running = chrome();
+  const owner = createTabPool({ launchChrome: async () => running, maxTabs: 1, tabSeconds: 60, idleMs: 30, log() {} });
+  t.after(() => owner.close());
+  const response = new Response();
+  owner.add(response, 'idle-fixture');
+  await until(() => response.granted);
+  await delay(50);
+  assert.equal(owner.running, running);
+  response.cancel();
+  await until(() => owner.counts.tabs === 0);
+  assert.equal(owner.running, running);
+  const timer = AbortSignal.timeout(2000);
+  while (owner.running && !timer.aborted) await delay(10);
+  assert.equal(owner.running, null);
+});
 
 test('a pool shares one startup, preserves FIFO, and removes cancelled queued leases', async (t) => {
   const running = chrome();

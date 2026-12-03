@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 /**
  * Scrape all article links + timestamps visible on the current tab.
- * Usage: ./scrape-page.js [--port 9222] [--owner-token token]
+ * Usage: browser-tools scrape-page [--session <id>]
  * Outputs JSON: [{headline, href, time}]
  */
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { activePage, parseOwnerToken, parsePort } from './browser-control.mjs';
+import { activePage } from './browser-control.mjs';
+import { connectCliSession } from './session.mjs';
 import { runBrowserResource } from './resource-helper.mjs';
 
 const ARTICLE_LIKE_PATH_SEGMENT_PATTERN = /(?:^|\/)(?:articles?|news|stor(?:y|ies)|(?:19|20)\d{2})(?=\/|$)/i;
@@ -14,13 +15,8 @@ const ARTICLE_LIKE_PATH_SEGMENT_PATTERN = /(?:^|\/)(?:articles?|news|stor(?:y|ie
 if (isDirectExecution()) await main();
 
 async function main() {
-  const args = process.argv.slice(2);
-  const port = parsePort(args);
-  const ownerToken = parseOwnerToken(args);
-
   await runBrowserResource({
-    port,
-    ownerToken,
+    connect: connectCliSession,
     getPage: activePage,
     run: async ({ page }) => {
       // Scroll to bottom to trigger lazy-loaded content

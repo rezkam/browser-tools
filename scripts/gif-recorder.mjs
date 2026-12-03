@@ -1,28 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
-import {
-  chmodSync,
-  closeSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
-import { basename, dirname, extname, join, parse, resolve } from 'node:path';
-import {
-  OWNER_TOKEN_ENV,
-  activePage,
-  browserToolsCacheDir,
-  connectBrowser,
-  ensureCacheDir,
-  normalizePort,
-  ownerTokenHash,
-  sleep,
-} from './browser-control.mjs';
-import { openPrivateFile } from './cdp-common.mjs';
-import { createRecordingLifecycle } from './recording-lifecycle.mjs';
+import { chmodSync } from 'node:fs';
+import { basename, extname, parse, resolve } from 'node:path';
+import { optionValue } from './browser-control.mjs';
+import { createRecordingLifecycle, waitForCaptureDelay } from './recording-lifecycle.mjs';
 
 export const DEFAULT_GIF_FPS = 10;
 export const DEFAULT_GIF_COLORS = 128;
@@ -30,8 +10,18 @@ export const DEFAULT_GIF_SCALE = 1;
 export const DEFAULT_GIF_PRE_ROLL_MS = 1000;
 export const DEFAULT_GIF_POST_ROLL_MS = 1000;
 export const DEFAULT_GIF_MAX_DURATION_SECONDS = 120;
-export const GIF_START_TIMEOUT_MS = 30000;
-export const GIF_STOP_TIMEOUT_MS = 30000;
+
+export function parseGifOptions(args) {
+  const value = (name) => optionValue(args, name, null);
+  return {
+    fps: parseBoundedNumber(value('--fps'), '--fps', { fallback: DEFAULT_GIF_FPS, min: 1, max: 30, integer: true }),
+    colors: parseBoundedNumber(value('--colors'), '--colors', { fallback: DEFAULT_GIF_COLORS, min: 2, max: 256, integer: true }),
+    scale: parseBoundedNumber(value('--scale'), '--scale', { fallback: DEFAULT_GIF_SCALE, min: 0.1, max: 2 }),
+    preRollMs: parseBoundedNumber(value('--pre-roll-ms'), '--pre-roll-ms', { fallback: DEFAULT_GIF_PRE_ROLL_MS, min: 100, max: 10000, integer: true }),
+    postRollMs: parseBoundedNumber(value('--post-roll-ms'), '--post-roll-ms', { fallback: DEFAULT_GIF_POST_ROLL_MS, min: 100, max: 10000, integer: true }),
+    maxDurationSeconds: parseBoundedNumber(value('--max-duration'), '--max-duration', { fallback: DEFAULT_GIF_MAX_DURATION_SECONDS, min: 1, max: 3600, integer: true }),
+  };
+}
 
 const GENERIC_GIF_STEMS = new Set([
   'animation',
@@ -49,36 +39,6 @@ const GENERIC_GIF_STEMS = new Set([
   'untitled',
   'website',
 ]);
-
-function writePrivateJson(file, value) {
-  const temporaryFile = `${file}.${process.pid}.tmp`;
-  writeFileSync(temporaryFile, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temporaryFile, file);
-  try {
-    chmodSync(file, 0o600);
-  } catch {
-    // Best effort. Recording state contains paths but never the owner token itself.
-  }
-}
-
-function readJson(file) {
-  try {
-    return JSON.parse(readFileSync(file, 'utf-8'));
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  }
-}
-
-function processExists(pid) {
-  if (!Number.isInteger(Number(pid)) || Number(pid) < 1) return false;
-  try {
-    process.kill(Number(pid), 0);
-    return true;
-  } catch (error) {
-    return error?.code === 'EPERM';
-  }
-}
 
 function normalizedStem(path) {
   return parse(basename(path)).name.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -108,83 +68,6 @@ export function parseBoundedNumber(value, name, { fallback, min, max, integer = 
     throw new Error(`Invalid ${name} value: expected ${kind} from ${min} to ${max}, got "${value}"`);
   }
   return number;
-}
-
-export function gifRecordingDirForPort(port) {
-  return join(browserToolsCacheDir(), `gif-recording-${normalizePort(port)}`);
-}
-
-export function gifRecordingStateFile(port) {
-  return join(gifRecordingDirForPort(port), 'state.json');
-}
-
-export function gifRecordingStopFile(port) {
-  return join(gifRecordingDirForPort(port), 'stop-request.json');
-}
-
-export function gifRecordingLogFile(port) {
-  return join(gifRecordingDirForPort(port), 'recorder.log');
-}
-
-export function readGifRecordingState(port) {
-  return readJson(gifRecordingStateFile(port));
-}
-
-export function gifRecordingReport(port) {
-  const normalizedPort = normalizePort(port);
-  const state = readGifRecordingState(normalizedPort);
-  if (!state) return { recording: false, port: normalizedPort };
-
-  const processRunning = processExists(state.pid);
-  const terminal = state.status === 'completed' || state.status === 'failed';
-  return {
-    recording: processRunning && !terminal,
-    processRunning,
-    port: normalizedPort,
-    pid: state.pid ?? null,
-    status: state.status ?? 'unknown',
-    phase: state.phase ?? null,
-    output: state.output ?? null,
-    startedAt: state.startedAt ?? null,
-    completedAt: state.completedAt ?? null,
-    reason: state.reason ?? null,
-    error: state.error ?? null,
-  };
-}
-
-export function claimGifRecording(port) {
-  const normalizedPort = normalizePort(port);
-  ensureCacheDir();
-  const recordingDir = gifRecordingDirForPort(normalizedPort);
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      mkdirSync(recordingDir, { mode: 0o700 });
-      return recordingDir;
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-
-      const state = readGifRecordingState(normalizedPort);
-      if (state && processExists(state.pid) && !['completed', 'failed'].includes(state.status)) {
-        throw new Error(`A GIF recording is already active on port ${normalizedPort}: ${state.output}`);
-      }
-
-      let stale = Boolean(state);
-      try {
-        stale ||= Date.now() - statSync(recordingDir).mtimeMs > GIF_START_TIMEOUT_MS;
-      } catch {
-        stale = true;
-      }
-      if (!stale) throw new Error(`A GIF recording is already starting on port ${normalizedPort}`);
-      rmSync(recordingDir, { recursive: true, force: true });
-    }
-  }
-
-  throw new Error(`Could not claim GIF recording state for port ${normalizedPort}`);
-}
-
-export function removeGifRecordingState(port) {
-  rmSync(gifRecordingDirForPort(port), { recursive: true, force: true });
 }
 
 export function assertFfmpegAvailable() {
@@ -262,36 +145,6 @@ export function createFfmpegGifEncoder({
   };
 }
 
-export function assertGifRecordingOwner(state, ownerToken) {
-  if (!state?.ownerTokenHash) throw new Error('GIF recording has no owner information');
-  if (!ownerToken) {
-    throw new Error(`Missing browser owner token. Export ${OWNER_TOKEN_ENV} with the token printed by browser-tools start`);
-  }
-  if (ownerTokenHash(ownerToken) !== state.ownerTokenHash) {
-    throw new Error('GIF recording is owned by another Browser Tools agent');
-  }
-}
-
-export function requestGifRecordingStop(port, ownerToken) {
-  const normalizedPort = normalizePort(port);
-  const state = readGifRecordingState(normalizedPort);
-  if (!state) throw new Error(`No GIF recording found on port ${normalizedPort}`);
-  assertGifRecordingOwner(state, ownerToken);
-  writePrivateJson(gifRecordingStopFile(normalizedPort), { requestedAt: new Date().toISOString() });
-  return state;
-}
-
-export async function waitForGifRecordingState(port, predicate, { timeoutMs = GIF_START_TIMEOUT_MS, intervalMs = 100 } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  let state = null;
-  while (Date.now() < deadline) {
-    state = readGifRecordingState(port);
-    if (state && predicate(state)) return state;
-    await sleep(intervalMs);
-  }
-  return state;
-}
-
 export async function recordGifSession({
   page,
   output,
@@ -302,8 +155,9 @@ export async function recordGifSession({
   postRollMs = DEFAULT_GIF_POST_ROLL_MS,
   maxDurationSeconds = DEFAULT_GIF_MAX_DURATION_SECONDS,
   shouldStop = () => false,
+  expediteSignal,
   onPhase = () => {},
-  sleepFn = sleep,
+  sleepFn = waitForCaptureDelay,
   now = () => Date.now(),
   encoderFactory = createFfmpegGifEncoder,
 }) {
@@ -335,9 +189,12 @@ export async function recordGifSession({
   let nextFrameAt = now();
   let frameCount = 0;
 
+  const pause = (ms) => sleepFn(ms, expediteSignal);
+
   const captureFrame = async () => {
     const waitMs = Math.max(0, nextFrameAt - now());
-    if (waitMs > 0) await sleepFn(waitMs);
+    if (waitMs > 0) await pause(waitMs);
+    if (expediteSignal?.aborted && frameCount > 0) return;
     const frame = await page.screenshot({
       type: 'png',
       encoding: 'binary',
@@ -353,9 +210,12 @@ export async function recordGifSession({
   const capturePeriod = async (durationMs) => {
     const periodStartedAt = now();
     const requiredFrames = Math.max(1, Math.ceil(durationMs / frameIntervalMs));
-    for (let frame = 0; frame < requiredFrames; frame += 1) await captureFrame();
+    for (let frame = 0; frame < requiredFrames; frame += 1) {
+      if (expediteSignal?.aborted && frameCount > 0) return;
+      await captureFrame();
+    }
     const remainingMs = periodStartedAt + durationMs - now();
-    if (remainingMs > 0) await sleepFn(remainingMs);
+    if (remainingMs > 0 && !expediteSignal?.aborted) await pause(remainingMs);
   };
 
   try {
@@ -364,7 +224,7 @@ export async function recordGifSession({
     await phase('recording');
 
     const deadline = now() + maxDurationSeconds * 1000;
-    while (!shouldStop() && now() < deadline) {
+    while (!shouldStop() && !expediteSignal?.aborted && now() < deadline) {
       await captureFrame();
     }
 
@@ -374,83 +234,10 @@ export async function recordGifSession({
     await capturePeriod(postRollMs);
     await finalize();
     lifecycle.transition('completed');
-    return { reason, frameCount };
+    return { reason: expediteSignal?.aborted ? 'anchor-exited' : reason, frameCount };
   } catch (error) {
     lifecycle.transition('failed', { error });
     await finalize().catch(() => {});
-    throw error;
-  }
-}
-
-export async function runGifRecordingWorker({
-  port,
-  output,
-  ownerToken,
-  fps = DEFAULT_GIF_FPS,
-  colors = DEFAULT_GIF_COLORS,
-  scale = DEFAULT_GIF_SCALE,
-  preRollMs = DEFAULT_GIF_PRE_ROLL_MS,
-  postRollMs = DEFAULT_GIF_POST_ROLL_MS,
-  maxDurationSeconds = DEFAULT_GIF_MAX_DURATION_SECONDS,
-}) {
-  const normalizedPort = normalizePort(port);
-  const stateFile = gifRecordingStateFile(normalizedPort);
-  const startedAt = new Date().toISOString();
-  const metadata = {
-    managedBy: 'browser-tools-gif-recorder',
-    pid: process.pid,
-    port: normalizedPort,
-    output,
-    ownerTokenHash: ownerTokenHash(ownerToken),
-    startedAt,
-    options: { fps, colors, scale, preRollMs, postRollMs, maxDurationSeconds },
-  };
-  const lifecycle = createRecordingLifecycle('gif', metadata, (state) => writePrivateJson(stateFile, state));
-
-  let browser;
-
-  try {
-    browser = await connectBrowser(normalizedPort, { ownerToken });
-    const page = await activePage(browser);
-    const result = await recordGifSession({
-      page,
-      output,
-      fps,
-      colors,
-      scale,
-      preRollMs,
-      postRollMs,
-      maxDurationSeconds,
-      shouldStop: () => existsSync(gifRecordingStopFile(normalizedPort)),
-      onPhase: (phase, reason) => lifecycle.transition(phase, reason ? { reason } : {}),
-    });
-    lifecycle.transition('completed', { reason: result.reason });
-  } catch (error) {
-    lifecycle.transition('failed', { error: error.message });
-    throw error;
-  } finally {
-    browser?.disconnect();
-  }
-}
-
-export function prepareGifOutput(output, { overwrite = false } = {}) {
-  mkdirSync(dirname(output), { recursive: true });
-  if (existsSync(output) && !overwrite) {
-    throw new Error(`GIF output already exists: ${output}. Choose another meaningful name or pass --overwrite`);
-  }
-  closeSync(openPrivateFile(output, 'w'));
-}
-
-export function claimAndPrepareGifOutput(port, output, options = {}, {
-  claim = claimGifRecording,
-  prepare = prepareGifOutput,
-  release = removeGifRecordingState,
-} = {}) {
-  claim(port);
-  try {
-    prepare(output, options);
-  } catch (error) {
-    release(port);
     throw error;
   }
 }

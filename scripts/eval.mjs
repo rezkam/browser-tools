@@ -6,23 +6,20 @@
  * Usage:
  *   scripts/eval.mjs 'document.title'
  *   scripts/eval.mjs 'await fetch("/api/data").then(r => r.json())'
- *   scripts/eval.mjs --port 9223 'document.title'
  *   scripts/eval.mjs --viewport 375x667 --mobile 'innerWidth'
- *   scripts/eval.mjs --owner-token "$BROWSER_TOOLS_OWNER_TOKEN" 'document.title'
  */
 
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { format } from 'node:util';
-import { activePage, parseOwnerToken, parsePort, stripBrowserSessionArgs, withBrowser } from './browser-control.mjs';
+import { activePage } from './browser-control.mjs';
+import { withCliSession } from './session.mjs';
 import { parseViewport, stripViewportArgs, withViewport } from './viewport.mjs';
 
 if (isDirectExecution()) await main();
 
 async function main() {
   const args = process.argv.slice(2);
-  const port = parsePort(args);
-  const ownerToken = parseOwnerToken(args);
   let viewport;
   try {
     viewport = parseViewport(args);
@@ -30,16 +27,16 @@ async function main() {
     console.error(`✗ ${error.message}`);
     process.exit(1);
   }
-  const code = stripViewportArgs(stripBrowserSessionArgs(args)).join(' ');
+  const code = stripViewportArgs(args).join(' ');
 
   if (!code) {
-    console.log("Usage: eval.js [--port <n>] [--viewport <width>x<height> [--mobile] [--scale <n>]] '<javascript>'");
+    console.log("Usage: browser-tools eval [--session <id>] [--viewport <width>x<height> [--mobile] [--scale <n>]] '<javascript>'");
     console.log("  ./eval.js 'document.title'");
     console.log('  ./eval.js \'document.querySelectorAll("a").length\'');
     process.exit(1);
   }
 
-  await withBrowser(port, async (browser) => {
+  await withCliSession(async (browser) => {
     const page = await activePage(browser);
     const result = await withViewport(page, viewport, () => page.evaluate((c) => {
       const AsyncFunction = (async () => {}).constructor;
@@ -47,7 +44,7 @@ async function main() {
     }, code));
 
     printResult(result);
-  }, { ownerToken });
+  });
 }
 
 function isDirectExecution() {

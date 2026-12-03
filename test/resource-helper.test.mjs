@@ -81,10 +81,10 @@ test('runCachedBrowserResource owns fresh browser page lifecycle, cache write, a
       tool: 'helper-b',
       cacheInput: { q: 'fresh' },
       outFile: file,
-      port: 9333,
-      ownerToken: 'owner-a',
-      connect: async (port, options) => {
-        calls.push(['connect', port, options]);
+      sessionId: 'session-a',
+      browserId: 'browser-a',
+      connect: async (id, options) => {
+        calls.push(['connect', id, options]);
         return browser;
       },
       readCache: () => null,
@@ -111,7 +111,7 @@ test('runCachedBrowserResource owns fresh browser page lifecycle, cache write, a
     assert.deepEqual(cachePayload.input, { q: 'fresh' });
     assert.equal(cachePayload.payload.pageUrl, 'https://example.test/data');
     assert.deepEqual(calls, [
-      ['connect', 9333, { ownerToken: 'owner-a' }],
+      ['connect', 'session-a', { browserId: 'browser-a' }],
       ['newPage', { background: true }],
       'close',
       'disconnect',

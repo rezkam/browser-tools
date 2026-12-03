@@ -4,69 +4,58 @@ import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { launchedEndpointMatches, syncChromeProfile, chromeLaunchArgs, managedChromeCommandSafety } from '../scripts/browser-control.mjs';
+import { browserWSEndpoint, launchedEndpointMatches } from '../scripts/browser-control.mjs';
 import { discoverChromeSourceDir } from '../scripts/browser-platform.mjs';
+import { hasLaunchArguments, launchMarker } from '../scripts/supervisor-process.mjs';
 
-test('endpoint verifier rejects non-managed local listeners without opening a WebSocket', { timeout: 3000 }, async () => {
+const record = { id: 'fixture', port: 19455, userDataDir: '/fixture/Chrome Profile', marker: launchMarker('fixture') };
+const argv = ['chrome', `--remote-debugging-port=${record.port}`, `--user-data-dir=${record.userDataDir}`, record.marker];
+
+function probe({ port = record.port, endpoint = `ws://127.0.0.1:${port}/devtools/browser/fixture`, listeners, processes = new Map(), verifyListener = (pid) => hasLaunchArguments(record, processes.get(pid) ?? {}) } = {}) {
+  return launchedEndpointMatches({ port, endpoint, verifyListener, ...(listeners ? { listeningPids: () => listeners } : {}) });
+}
+
+test('endpoint verifier rejects non-managed local listeners without opening a WebSocket', { timeout: 3000 }, async (t) => {
   let connected = false;
   const server = createServer(() => { connected = true; });
   server.on('upgrade', () => { connected = true; });
-  await new Promise(r => server.listen(0, '127.0.0.1', r));
-  const port = server.address().port;
-  try {
-    assert.equal(await launchedEndpointMatches({
-      port,
-      endpoint: 'ws://127.0.0.1:' + port + '/devtools/browser/test',
-      state: { userDataDir: '/nonexistent', managedToken: 'test' },
-      timeoutMs: 150,
-    }), false);
-    assert.equal(connected, false);
-  } finally {
-    await new Promise(r => server.close(r));
-  }
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  assert.equal(await probe({ port: server.address().port }), false);
+  assert.equal(connected, false);
 });
 
-test('endpoint verifier matches listener PID command arguments without --enable-automation', async () => {
-  const port = 19455;
-  const state = { userDataDir: '/nonexistent/fixture-profile', managedToken: 'fixture-launch' };
-  const managedCommand = [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${state.userDataDir}`,
-    `--pi-browser-tools-managed=${state.managedToken}`,
-    '',
-  ].join('\0');
-  const probe = (identity, listeners = [4242], commands = new Map([[4242, managedCommand]])) => launchedEndpointMatches({
-    port,
-    endpoint: `ws://127.0.0.1:${port}/devtools/browser/fixture`,
-    state: identity,
-    listeningPids: () => listeners,
-    readCommand: (pid) => commands.get(pid) ?? null,
+test('the Chrome version probe never follows a redirect off its original endpoint', { timeout: 5000 }, async (t) => {
+  let requests = 0;
+  const destination = createServer((_request, response) => {
+    requests++;
+    response.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:19455/devtools/browser/fixture' }));
   });
-  assert.equal(await probe(state), true);
-  assert.equal(await probe({ ...state, managedToken: 'other-launch' }), false);
-  assert.equal(await probe({ ...state, userDataDir: '/nonexistent/other-profile' }), false);
-  assert.equal(await probe(state, []), false, 'no listener must fail closed');
-  assert.equal(
-    await probe(state, [4242, 9999], new Map([[4242, managedCommand], [9999, 'node rogue-server.js']])),
-    false,
-    'any non-matching listener on the same port must fail closed',
-  );
-  assert.equal(await probe(state), true, 'a fresh probe can retry after rejection');
+  const origin = createServer((_request, response) => {
+    response.writeHead(302, { location: `http://127.0.0.1:${destination.address().port}/fixture` }).end();
+  });
+  for (const server of [destination, origin]) {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise((resolve) => server.close(resolve)));
+  }
+  assert.equal(await browserWSEndpoint(origin.address().port), null);
+  assert.equal(requests, 0);
 });
 
-test('malformed WebSocket URL fails closed instead of rejecting launch cleanup', async () => {
-  assert.equal(await launchedEndpointMatches({ port: 19450, endpoint: 'ws://127.0.0.1:19450/devtools/browser/test#fragment', state: { managedToken: 'test', userDataDir: '/nonexistent' } }), false);
+test('every listener needs verified launch arguments; embedded flags are not separate arguments', async () => {
+  const processes = new Map([[4242, { argv }], [9999, { argv: ['node', '--message=' + argv.slice(1).join(' ')] }]]);
+  assert.equal(await probe({ listeners: [4242], processes }), true);
+  assert.equal(await probe({ listeners: [], processes }), false);
+  assert.equal(await probe({ listeners: [4242, 9999], processes }), false);
+  assert.equal(await probe({ listeners: [9999], processes }), false);
+  assert.equal(await launchedEndpointMatches({ port: record.port, endpoint: `ws://127.0.0.1:${record.port}/devtools/browser/fixture`, listeningPids: () => [4242] }), false);
 });
 
-test('marker cannot bypass endpoint authority', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'bt-marker-'));
-  try {
-    writeFileSync(join(root, 'DevToolsActivePort'), '19450\n/devtools/browser/test\n');
-    for (const endpoint of ['ws://example.invalid:19450/devtools/browser/test', 'http://127.0.0.1:19450/devtools/browser/test', 'ws://127.0.0.1:19450/devtools/browser/test']) {
-      assert.equal(await launchedEndpointMatches({ port: 19451, endpoint, state: { userDataDir: root } }), false);
-    }
-  } finally { rmSync(root, { recursive: true, force: true }); }
+test('unsafe WebSocket authority is rejected even with a verified listener', async () => {
+  const host = `127.0.0.1:${record.port}`;
+  for (const endpoint of [`ws://${host}/devtools/browser/test#fragment`, `ws://user@${host}/devtools/browser/test`, `ws://example.invalid:${record.port}/devtools/browser/test`, `http://${host}/devtools/browser/test`, 'ws://127.0.0.1:19451/devtools/browser/test']) {
+    assert.equal(await probe({ endpoint, listeners: [4242], verifyListener: () => true }), false);
+  }
 });
 
 test('bare snap PATH override selects snap profile even when native profile exists', () => {
@@ -77,25 +66,4 @@ test('bare snap PATH override selects snap profile even when native profile exis
     writeFileSync(join(root, 'chromium'), '#!/bin/sh\nexec snap run chromium "$@"\n', { mode: 0o755 });
     assert.equal(discoverChromeSourceDir({ chromeBin: 'chromium', platform: 'linux', env: { PATH: root }, home: root }), join(root, 'snap', 'chromium', 'common', 'chromium'));
   } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-test('procfs argv boundaries reject managed flags embedded in another argument', () => {
-  const args = chromeLaunchArgs({ port: 9222, managedToken: 'expected' });
-  const state = { managedBy: 'browser-tools', pid: 123, port: 9222, userDataDir: args.find(a => a.startsWith('--user-data-dir=')).slice(16), managedToken: 'expected', args };
-  assert.equal(managedChromeCommandSafety({ pid: 123, port: 9222, state, command: ['browser', ...args, ''].join('\0') }).ok, true);
-  assert.equal(managedChromeCommandSafety({ pid: 123, port: 9222, state, command: ['not-browser', '--message=hello ' + args.join(' '), ''].join('\0') }).ok, false);
-});
-
-test('cached profile cannot be reused from a different source root', () => {
-  const root = mkdtempSync(join(tmpdir(), 'bt-source-cache-'));
-  const old = process.env.BROWSER_TOOLS_CACHE_DIR;
-  process.env.BROWSER_TOOLS_CACHE_DIR = root;
-  try {
-    const destDir = join(root, 'chrome-data-19459');
-    mkdirSync(join(destDir, 'Default'), { recursive: true });
-    writeFileSync(join(destDir, 'Local State'), '{}');
-    writeFileSync(join(destDir, 'Default', 'Cookies'), '');
-    writeFileSync(join(root, 'chrome-profile-sync-19459.json'), JSON.stringify({ sourceDir: join(root, 'account-A'), includeGoogle: false, googleStripOk: true }));
-    assert.throws(() => syncChromeProfile('Default', { port: 19459, destDir, sourceDir: join(root, 'account-B') }), /profile folder not found/);
-  } finally { if (old === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR; else process.env.BROWSER_TOOLS_CACHE_DIR = old; rmSync(root, { recursive: true, force: true }); }
 });

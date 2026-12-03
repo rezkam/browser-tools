@@ -10,10 +10,7 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  OWNER_TOKEN_ENV,
   hasFlag,
-  parseOwnerToken,
-  parsePort,
   requiredOptionValue,
 } from './browser-control.mjs';
 import {
@@ -33,10 +30,10 @@ Options:
   --params <json>          CDP parameters as a JSON object
   --params-file <path>     Read parameters from a file instead of process arguments
   --redact                 Redact sensitive-looking values from the result
-  --port <n>               Managed browser port (default: 9222)
-  --owner-token <token>    Prefer ${OWNER_TOKEN_ENV} instead
+  --session <id>          Select a supervised session
+  --browser <id>          Select a browser within the session
 
-Direct calls target the active tab and require its owner token. Methods that bypass
+Direct calls target the active tab of the selected browser. Methods that bypass
 managed-browser lifecycle safety are blocked. Prefer --params-file for sensitive input.
 Each call uses its own CDP session, so Emulation overrides end when the call returns.
 For a screen size, use --viewport on screenshot, eval, or nav.`);
@@ -74,13 +71,8 @@ export function sanitizeCdpCallResult(method, result, { redact = false } = {}) {
 async function callMethod(args) {
   const method = validateCdpMethod(args[0]);
   const rest = args.slice(1);
-  const port = parsePort(rest);
-  const ownerToken = parseOwnerToken(rest);
-  if (!ownerToken) {
-    throw new Error(`Missing browser owner token. Export ${OWNER_TOKEN_ENV} with the token printed by browser-tools start`);
-  }
   const params = parseParams(rest);
-  const result = await withPageCdpSession(port, ownerToken, ({ session }) => session.send(method, params));
+  const result = await withPageCdpSession(({ session }) => session.send(method, params));
   const output = sanitizeCdpCallResult(method, result, { redact: hasFlag(rest, '--redact') });
   console.log(JSON.stringify(output, null, 2));
   if (/^Emulation\.set/.test(method)) console.error(SESSION_SCOPED_NOTE);
