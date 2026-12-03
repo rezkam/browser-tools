@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, utimesSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import WebSocket from 'ws';
 import {
@@ -14,7 +14,8 @@ import { matchJournaledLaunch, openLaunchJournal } from './supervisor-journal.mj
 import { selectAnchoredSession } from './supervisor-anchor.mjs';
 import { cloneIsStamped, cloneStamp, recoverCloneSwap, replaceClone } from './supervisor-clone.mjs';
 
-import { chromeSessionEnv } from './supervisor-ipc.mjs';
+import { chromeSessionEnv, supervisorSocketPath } from './supervisor-ipc.mjs';
+import { trySupervisorLock } from './supervisor-lock.mjs';
 
 const timeoutForStart = 20_000;
 const maxUnanchoredMs = 2 * 60 * 60_000;
@@ -48,6 +49,29 @@ function privateDirectory(path) {
   try { mkdirSync(path, { mode: 0o700 }); } catch (error) { if (error.code !== 'EEXIST') throw error; }
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw new Error(`Not a private Chrome directory: ${path}`);
+}
+
+async function reservePort(journal, signal) {
+  const directory = dirname(supervisorSocketPath());
+  const reserved = new Set(journal.list().map(({ port }) => port));
+  for (let port = 9222; port < 9322; port++) {
+    signal.throwIfAborted();
+    if (reserved.has(port)) continue;
+    const release = await trySupervisorLock(join(directory, `chrome-port-${port}.sqlite`));
+    if (!release) continue;
+    let claimed = false;
+    try {
+      const occupied = await isPortOccupied(port);
+      signal.throwIfAborted();
+      if (!occupied) {
+        claimed = true;
+        return { port, release };
+      }
+    } finally {
+      if (!claimed) release();
+    }
+  }
+  throw new Error('No Chrome debugging port is available');
 }
 
 export async function createChromeManager({ root, supervisor }) {
@@ -334,13 +358,6 @@ export async function createChromeManager({ root, supervisor }) {
     const userAgent = headless ? await requireHeadlessUserAgent(chromeBin, env, clientSignal) : null;
     clientSignal?.throwIfAborted();
     collectClones();
-    let port;
-    const reserved = new Set(journal.list().map(({ port }) => port));
-    for (let candidate = 9222; candidate < 9322; candidate++) {
-      if (!reserved.has(candidate) && !await isPortOccupied(candidate)) { port = candidate; break; }
-    }
-    clientSignal?.throwIfAborted();
-    if (!port) throw new Error('No Chrome debugging port is available');
     if (typeof includeGoogle !== 'boolean' || typeof forceProfileSync !== 'boolean') throw new TypeError('Invalid profile options');
     const requested = typeof profileName === 'string' || typeof taskName === 'string';
     const sourceDir = requested ? browserToolsChromeSourceDir() : undefined;
@@ -354,13 +371,17 @@ export async function createChromeManager({ root, supervisor }) {
         throw new Error('This profile clone is still in use by a live process');
       }
     }
-    const existing = sessionId === undefined ? undefined : select(sessionId); // Recheck after asynchronous admission probes.
     const id = randomUUID();
     const createdAt = Date.now();
-    const record = { id, sessionId: sessionId ?? id, sessionCreatedAt: existing?.sessionCreatedAt ?? existing?.createdAt ?? createdAt, port, createdAt, marker: launchMarker(id), ...paths(id, cloneKey), cloneKey, headless, extensionDebugging, idleMs, anchor, pooled, pid: null, startIdentity: null };
-    open(record);
-    const launchDone = Promise.withResolvers();
+    const launchPaths = paths(id, cloneKey);
+    const { port, release: releasePort } = await reservePort(journal, clientSignal);
+    let opened = false;
     try {
+      const existing = sessionId === undefined ? undefined : select(sessionId); // Recheck after asynchronous admission probes.
+      const record = { id, sessionId: sessionId ?? id, sessionCreatedAt: existing?.sessionCreatedAt ?? existing?.createdAt ?? createdAt, port, createdAt, marker: launchMarker(id), ...launchPaths, cloneKey, headless, extensionDebugging, idleMs, anchor, pooled, pid: null, startIdentity: null };
+      open(record);
+      opened = true;
+      const launchDone = Promise.withResolvers();
       try {
         await supervisor.allocate(id, 'browser', () => {
           journal.intent(record);
@@ -415,8 +436,13 @@ export async function createChromeManager({ root, supervisor }) {
         } finally { hold.release(); }
       } finally { launchDone.resolve(); }
     } catch (error) {
-      try { await supervisor.close(id); } catch (cleanup) { throw new AggregateError([error, cleanup], `${error.message}; ${cleanup.message}`); }
+      if (opened) {
+        try { await supervisor.close(id); } catch (cleanup) { throw new AggregateError([error, cleanup], `${error.message}; ${cleanup.message}`); }
+      }
       throw error;
+    } finally {
+      // Do not hand the port to another supervisor while Chrome is still starting.
+      releasePort();
     }
   }
 

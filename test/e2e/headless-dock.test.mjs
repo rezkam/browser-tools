@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -137,6 +139,12 @@ test('native macOS NSWorkspace Chrome survives daemon restart and stops with its
   };
   const socket = supervisorSocketPath({ env });
   const run = async (...args) => (await runBrowserTools(args, env)).stdout;
+  const server = createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end('<title>Native workspace fixture</title>');
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
   let clean = false;
   try {
     const initial = JSON.parse(await run('daemon', 'start'));
@@ -146,7 +154,7 @@ test('native macOS NSWorkspace Chrome survives daemon restart and stops with its
     assert.notEqual(original.parentPid, initial.pid, 'NSWorkspace launch is not a child of the daemon');
     assert(hasLaunchArguments({ id: started.browserId, marker: launchMarker(started.browserId),
       port: started.port, userDataDir: started.userDataDir }, original));
-    await run('nav', 'data:text/html,<title>Native workspace fixture</title>', '--session', started.id);
+    await run('nav', `http://127.0.0.1:${server.address().port}/`, '--session', started.id);
     const daemon = inspectProcess(initial.pid);
     assert(daemon?.startIdentity);
     process.kill(initial.pid, 'SIGKILL');
