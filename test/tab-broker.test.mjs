@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -108,12 +109,12 @@ test('a tab held past its time limit is closed and its lease ends', { skip }, as
 test('a client that exits without releasing frees its tab', { skip }, async (t) => {
   const { url } = await broker(t, { maxTabs: 1 });
   const module = fileURLToPath(new URL('../scripts/tab-broker.mjs', import.meta.url));
-  const child = spawn(process.execPath, [
+  const { stdout } = await promisify(execFile)(process.execPath, [
     '--input-type=module',
     '-e',
     `const { leaseTab } = await import(${JSON.stringify(module)}); await leaseTab(${JSON.stringify(url)}, { client: 'child' }); console.log('leased'); process.exit(0);`,
-  ]);
-  await new Promise((resolve) => child.stdout.once('data', resolve));
+  ], { timeout: 30_000 });
+  assert.match(stdout, /\bleased\b/);
   const lease = await leaseTab(url, { client: 'after-exit' });
   lease.release();
 });

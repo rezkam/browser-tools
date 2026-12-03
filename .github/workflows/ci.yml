@@ -34,9 +34,6 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
-      - name: Run Tests
-        run: npm test
-
       # NSWorkspace did not expose CDP on the hosted macOS runner.
       # Exercise the supported direct-executable launch here; NSWorkspace routing
       # is covered separately by the launcher contract fixture below.
@@ -47,12 +44,23 @@ jobs:
           chmod 700 "$RUNNER_TEMP/browser-tools-chrome"
           echo "BROWSER_TOOLS_CHROME_BIN=$RUNNER_TEMP/browser-tools-chrome" >> "$GITHUB_ENV"
 
+      - name: Run Tests
+        timeout-minutes: 5
+        run: |
+          args=(--experimental-sqlite --test --test-concurrency=1 test/*.mjs)
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node "${args[@]}"
+          else
+            node "${args[@]}"
+          fi
+
       - name: Ensure ffmpeg for GIF recording smoke
         run: |
           if command -v ffmpeg >/dev/null; then exit 0; fi
           if [ "$RUNNER_OS" = macOS ]; then brew install ffmpeg; else sudo apt-get update && sudo apt-get install -y ffmpeg; fi
 
       - name: Real sandboxed Chrome smoke
+        timeout-minutes: 8
         run: |
           args=(--test --test-concurrency=1 test/e2e/platform-smoke.test.mjs test/e2e/extensions.test.mjs test/e2e/viewport.test.mjs test/e2e/supervisor-chrome.test.mjs test/e2e/supervisor-idle.test.mjs test/e2e/record-gif.test.mjs test/e2e/network-capture.test.mjs test/e2e/headless-dock.test.mjs)
           if [ "$RUNNER_OS" = Linux ]; then
