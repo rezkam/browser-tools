@@ -49,7 +49,11 @@ async function assertNoPageAttachments(endpoint, expectedUrl) {
   assert.deepEqual(targets.filter(({ attached }) => attached !== false), [], 'idle Chrome still has attached page targets');
 }
 
-test('supervisor recovery, recording, extensions, profiles and shared browser capacity', { timeout: 90_000 }, async (t) => {
+test('supervisor recovery, recording, extensions, profiles and shared browser capacity', { timeout: 240_000 }, async (t) => {
+  // One scenario restarts the daemon several times and exercises multiple real
+  // browsers and recorders. Keep its operation deadlines independent of CI speed.
+  const startedAt = performance.now();
+  const phase = label => console.log(`supervisor e2e +${Math.round(performance.now() - startedAt)}ms: ${label}`);
   const root = mkdtempSync(join(process.env.BROWSER_TOOLS_TEST_SCRATCH || tmpdir(), 'bt-supervisor-e2e-'));
   guardBrowserProcesses(t, root, { stateRoots: ['.', 'other-state-root'] });
   const oldCache = process.env.BROWSER_TOOLS_CACHE_DIR;
@@ -109,6 +113,7 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
   }
 
   try {
+    phase('start daemon and verify launch configuration');
     const first = await runDaemon();
     assert.equal(first.patchConfig.REBROWSER_PATCHES_RUNTIME_FIX_MODE, 'addBinding');
     assert.equal(first.limits.browser, 4);
@@ -157,6 +162,7 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
       rmSync(stalledVersion);
       await runDaemon();
     }
+    phase('launch Chrome and verify page and session activity');
     const started = JSON.parse((await cli(['start', '--headless', '--idle', '120'], { TZ: 'Pacific/Auckland', LANG: 'en_NZ.UTF-8' })).stdout);
     if (process.platform === 'linux') {
       assert.deepEqual(readFileSync(launchEnv, 'utf8').trimEnd().split('\n'), ['Pacific/Auckland', 'en_NZ.UTF-8']);
@@ -199,6 +205,7 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
     browser = null;
     await assertNoPageAttachments(started.endpoint, url);
 
+    phase('verify isolated daemon and recover the original browser');
     const isolatedEnv = { ...env, BROWSER_TOOLS_CACHE_DIR: join(root, 'other-state-root') };
     const isolatedPath = supervisorSocketPath({ env: isolatedEnv });
     const isolatedCli = (args) => promisify(execFile)(process.execPath, [bin, ...args], { env: isolatedEnv, timeout: 10_000 });
@@ -260,6 +267,7 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
     await run(['screenshot', '--output', explicitScreenshot]);
     await assertNoPageAttachments(started.endpoint, url);
     const interrupted = join(root, 'interrupted_events.jsonl');
+    phase('exercise recorder failures, concurrent captures and daemon loss');
     const interruptedRun = JSON.parse((await run(['record-cdp', 'start', '--output', interrupted, '--domain', 'Network'])).stdout);
     const interruptedUrl = `${url}?interrupted=1`;
     await run(['nav', interruptedUrl]);
@@ -352,6 +360,7 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
     assert(!readdirSync(root).some((name) => name.startsWith('.browser-tools-capture-')));
     await assertNoPageAttachments(surviving.endpoint, fixtureUrl);
 
+    phase('verify anchor exit cleans its browser without touching another session');
     const owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)'], { stdio: 'ignore' });
     const exited = once(owner, 'exit');
     try {
@@ -429,6 +438,7 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
     assert.equal(await supervisorRequest(path, 'browser.endpoint', { id: surviving.id }), surviving.endpoint);
     await stopSession(surviving.id);
 
+    phase('load and update a real MV3 extension');
     const withExtension = await startSession({ headless: true, extensions: [directory] });
     const [installed] = withExtension.extensions;
     assert.equal(installed.workerVerified, true);
@@ -449,6 +459,7 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
     browser = null;
     await stopSession(withExtension.id);
 
+    phase('verify clone persistence, screenshot and crash recovery');
     const clone = await startSession({ headless: true, profileName: 'Default' });
     await assert.rejects(startSession({ headless: true, profileName: 'Default', forceProfileSync: true }), /already reserved/);
     browser = await connectSession(clone.id);
@@ -629,6 +640,7 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
     assert.equal(daemon.child.kill('SIGKILL'), true);
     assert.deepEqual(await daemon.exited, [null, 'SIGKILL']);
     await assert.rejects(supervisorRequest(path, 'daemon.status'), { code: 'ECONNREFUSED' });
+    phase('verify automatic daemon recovery and final shutdown');
     const automatic = JSON.parse((await cli(['daemon', 'status'])).stdout);
     assert.notEqual(automatic.pid, stalePid);
     assert.match((await cli(['eval', 'document.title'])).stdout, /Supervisor recovery/);

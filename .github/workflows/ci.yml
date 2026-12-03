@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout Repo
@@ -34,6 +34,13 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
+      - name: Select system Chrome on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          chrome=/usr/bin/google-chrome-stable
+          test -x "$chrome"
+          echo "BROWSER_TOOLS_CHROME_BIN=$chrome" >> "$GITHUB_ENV"
+
       # NSWorkspace did not expose CDP on the hosted macOS runner.
       # Exercise the supported direct-executable launch here; NSWorkspace routing
       # is covered separately by the launcher contract fixture below.
@@ -44,8 +51,19 @@ jobs:
           chmod 700 "$RUNNER_TEMP/browser-tools-chrome"
           echo "BROWSER_TOOLS_CHROME_BIN=$RUNNER_TEMP/browser-tools-chrome" >> "$GITHUB_ENV"
 
-      - name: Run Tests
-        timeout-minutes: 5
+      - name: Check that the selected Chrome can render a fresh page
+        timeout-minutes: 1
+        run: |
+          set -o pipefail
+          "$BROWSER_TOOLS_CHROME_BIN" --version
+          profile=$(mktemp -d)
+          trap 'rm -rf -- "$profile"' EXIT
+          "$BROWSER_TOOLS_CHROME_BIN" --headless=new --no-first-run \
+            --user-data-dir="$profile" --dump-dom 'data:text/html,<title>Chrome fixture</title><p>Rendered by Chrome</p>' \
+            | grep -F '<p>Rendered by Chrome</p>'
+
+      - name: Run unit and real-browser contract tests
+        timeout-minutes: 6
         run: |
           args=(--experimental-sqlite --test --test-concurrency=1 test/*.mjs)
           if [ "$RUNNER_OS" = Linux ]; then
