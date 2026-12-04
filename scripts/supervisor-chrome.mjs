@@ -74,11 +74,23 @@ async function reservePort(journal, signal) {
   throw new Error('No Chrome debugging port is available');
 }
 
+function chromeScratchRoot(uid) {
+  return join('/tmp', `browser-tools-${uid}`, 'c');
+}
+
+export function chromeScratchPath(id, uid = process.getuid()) {
+  if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(id)) throw new Error('Invalid Chrome launch ID');
+  // Chrome appends its own temporary directory and SingletonSocket. Keep all
+  // 128 bits of the launch ID without spending 36 bytes on its UUID spelling.
+  const encoded = Buffer.from(id.replaceAll('-', ''), 'hex').toString('base64url');
+  return join(chromeScratchRoot(uid), encoded);
+}
+
 export async function createChromeManager({ root, supervisor }) {
   const journal = await openLaunchJournal(root);
   const profiles = join(root, 'supervisor', 'fresh');
   const clones = join(root, 'supervisor', 'clones');
-  const tmp = join('/tmp', `browser-tools-${process.getuid()}`, 'chrome');
+  const tmp = chromeScratchRoot(process.getuid());
   const running = new Map();
   const groupOf = (record) => record.sessionId ?? record.id;
   const members = (id) => [...running.values()].filter((record) => groupOf(record) === id);
@@ -102,10 +114,10 @@ export async function createChromeManager({ root, supervisor }) {
   const lifetime = new AbortController();
 
   function paths(id, cloneKey) {
-    if (!/^[\da-f-]{36}$/.test(id)) throw new Error('Invalid Chrome launch ID');
+    const scratch = chromeScratchPath(id);
     if (cloneKey && !/^[\da-f]{64}$/.test(cloneKey)) throw new Error('Invalid Chrome clone key');
     return { userDataDir: cloneKey ? join(clones, cloneKey) : join(profiles, id),
-      tempDir: process.platform === 'linux' ? join(tmp, id) : null };
+      tempDir: process.platform === 'linux' ? scratch : null };
   }
 
   function validatePaths(record) {

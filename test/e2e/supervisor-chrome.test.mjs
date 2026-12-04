@@ -14,6 +14,7 @@ import { connectSession, loadSessionExtension, startSession, stopSession } from 
 import { supervisorLockPath, supervisorRequest, supervisorSocketPath } from '../../scripts/supervisor-ipc.mjs';
 import { inspectProcess, launchMarker } from '../../scripts/supervisor-process.mjs';
 import { openLaunchJournal } from '../../scripts/supervisor-journal.mjs';
+import { chromeScratchPath } from '../../scripts/supervisor-chrome.mjs';
 import { SUPERVISOR_TICK_MS } from '../../scripts/supervisor.mjs';
 import { leaseTab } from '../../scripts/tab-broker.mjs';
 import { browserToolsChromeBin, connectLeasedTab, connectBrowser, withBrowser } from '../../scripts/browser-control.mjs';
@@ -514,7 +515,7 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
     try {
       journal.intent({ id: swapId, port: clone.port, cloneKey: basename(clone.userDataDir),
         marker: launchMarker(swapId), userDataDir: clone.userDataDir,
-        tempDir: process.platform === 'linux' ? join('/tmp', `browser-tools-${process.getuid()}`, 'chrome', swapId) : null });
+        tempDir: process.platform === 'linux' ? chromeScratchPath(swapId) : null });
     } finally { journal.close(); }
     mkdirSync(staged, { mode: 0o700 });
     writeFileSync(join(staged, '.browser-tools-clone'), '', { mode: 0o600 });

@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { browserToolsChromeBin } from '../scripts/browser-control.mjs';
 import { startSession, stopSession } from '../scripts/session.mjs';
-import { createChromeManager } from '../scripts/supervisor-chrome.mjs';
+import { chromeScratchPath, createChromeManager } from '../scripts/supervisor-chrome.mjs';
 import { supervisorRequest, supervisorSocketPath } from '../scripts/supervisor-ipc.mjs';
 import { openLaunchJournal } from '../scripts/supervisor-journal.mjs';
 import { launchMarker } from '../scripts/supervisor-process.mjs';
@@ -14,7 +14,15 @@ import { createSupervisor } from '../scripts/supervisor.mjs';
 import { guardBrowserProcesses } from './helpers/browser-reaper.mjs';
 
 const linux = process.platform === 'linux';
-const tempPath = (id) => join('/tmp', `browser-tools-${process.getuid()}`, 'chrome', id);
+const tempPath = chromeScratchPath;
+
+test('Linux scratch paths fit the Chromium singleton socket and preserve the launch ID', () => {
+  const id = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+  const scratch = chromeScratchPath(id, 4_294_967_294);
+  assert.equal(Buffer.from(scratch.split('/').at(-1), 'base64url').toString('hex'), id.replaceAll('-', ''));
+  const socket = join(scratch, '.org.chromium.Chromium.XXXXXX', 'SingletonSocket');
+  assert(Buffer.byteLength(socket) < 108, 'leave room for the NUL in Linux sockaddr_un.sun_path');
+});
 
 test('supervisor recovery cleans journaled dead-launch scratch without sweeping unrelated paths', { skip: !linux }, async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'bt-temp-recovery-')));
@@ -102,7 +110,7 @@ test('supervised Chrome has a short private Linux scratch directory that disappe
     finally { journal.close(); }
     assert.equal(recorded.id, started.browserId);
     assert.equal(recorded.tempDir, tempPath(started.browserId));
-    assert(Buffer.byteLength(recorded.tempDir) < 80);
+    assert(Buffer.byteLength(join(recorded.tempDir, '.org.chromium.Chromium.XXXXXX', 'SingletonSocket')) < 108);
     assert.equal(statSync(recorded.tempDir).mode & 0o777, 0o700);
     await stopSession(started.id);
     assert(!existsSync(recorded.tempDir));

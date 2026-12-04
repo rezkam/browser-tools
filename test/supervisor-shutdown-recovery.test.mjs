@@ -7,7 +7,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { createChromeManager } from '../scripts/supervisor-chrome.mjs';
+import { chromeScratchPath, createChromeManager } from '../scripts/supervisor-chrome.mjs';
 import { supervisorSocketPath } from '../scripts/supervisor-ipc.mjs';
 import { openLaunchJournal } from '../scripts/supervisor-journal.mjs';
 import { inspectProcess, launchMarker } from '../scripts/supervisor-process.mjs';
@@ -27,7 +27,7 @@ test('recovery starts independent terminal browser stops without waiting for a s
         const id = randomUUID();
         const marker = launchMarker(id);
         const userDataDir = join(root, 'supervisor', 'fresh', id);
-        const tempDir = process.platform === 'linux' ? join('/tmp', `browser-tools-${process.getuid()}`, 'chrome', id) : null;
+        const tempDir = process.platform === 'linux' ? chromeScratchPath(id) : null;
         journal.intent({ id, port, userDataDir, tempDir, marker, stopping: true, pooled: index === 1 });
         const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)', '--',
           `--remote-debugging-port=${port}`, `--user-data-dir=${userDataDir}`, marker], { stdio: 'ignore' });
@@ -79,7 +79,7 @@ test('recovery reserves a draining profile without blocking a healthy browser', 
     async function seed(port, sessionId) {
       const id = randomUUID();
       const userDataDir = join(root, 'supervisor', 'fresh', id);
-      const tempDir = process.platform === 'linux' ? join('/tmp', `browser-tools-${process.getuid()}`, 'chrome', id) : null;
+      const tempDir = process.platform === 'linux' ? chromeScratchPath(id) : null;
       const marker = launchMarker(id);
       mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
       journal.intent({ id, sessionId, port, userDataDir, tempDir, marker, headless: true, idleMs: null });
@@ -146,7 +146,7 @@ for (const reason of ['clean', 'plain', 'unanchored expiry', 'daemon shutdown', 
   const id = randomUUID();
   const cloneKey = 'a'.repeat(64);
   const userDataDir = join(root, 'supervisor', 'clones', cloneKey);
-  const tempDir = process.platform === 'linux' ? join('/tmp', `browser-tools-${process.getuid()}`, 'chrome', id) : null;
+  const tempDir = process.platform === 'linux' ? chromeScratchPath(id) : null;
   const probeEntered = Promise.withResolvers();
   let stallProbe = false;
   const listener = createServer((_request, response) => {
