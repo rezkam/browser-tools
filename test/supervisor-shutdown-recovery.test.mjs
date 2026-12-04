@@ -61,7 +61,7 @@ test('recovery starts independent terminal browser stops without waiting for a s
   }
 });
 
-test('recovery reserves a draining profile without blocking a healthy browser', { timeout: 12_000 }, async (t) => {
+test('recovery reserves a draining profile without blocking a healthy browser', { timeout: 20_000 }, async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'bt-shutdown-draining-')));
   const supervisor = createSupervisor({ tickMs: 60_000 });
   const children = [];
@@ -131,6 +131,43 @@ test('recovery reserves a draining profile without blocking a healthy browser', 
       await manager?.close();
       rmSync(root, { recursive: true, force: true });
     }
+  }
+});
+
+test('recovery waits for a slow profile helper to exit before removing the profile', { timeout: 15_000 }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'bt-shutdown-slow-helper-')));
+  supervisorSocketPath({ env: { BROWSER_TOOLS_CACHE_DIR: root } });
+  const id = randomUUID();
+  const userDataDir = join(root, 'supervisor', 'fresh', id);
+  const tempDir = process.platform === 'linux' ? chromeScratchPath(id) : null;
+  const marker = launchMarker(id);
+  const supervisor = createSupervisor({ tickMs: 60_000 });
+  let child, exited, manager;
+  try {
+    mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
+    const browser = spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000)', '--', '--remote-debugging-port=29420', `--user-data-dir=${userDataDir}`, marker], { stdio: 'ignore' });
+    const browserExited = once(browser, 'exit');
+    try {
+      await once(browser, 'spawn');
+      const journal = await openLaunchJournal(root);
+      try {
+        journal.intent({ id, port: 29420, userDataDir, tempDir, marker, stopping: true });
+        journal.started(id, inspectProcess(browser.pid));
+      } finally { journal.close(); }
+    } finally { browser.kill('SIGKILL'); await browserExited; }
+    child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3500)', '--', '--type=utility', `--user-data-dir=${userDataDir}`], { stdio: 'ignore' });
+    exited = once(child, 'exit');
+    await once(child, 'spawn');
+    manager = await createChromeManager({ root, supervisor });
+    assert.deepEqual(supervisor.status(), []);
+    assert.deepEqual(await exited, [0, null], 'the helper exits without being signaled');
+    assert(!existsSync(userDataDir));
+  } finally {
+    child?.kill('SIGKILL');
+    await exited;
+    await supervisor.shutdown();
+    await manager?.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

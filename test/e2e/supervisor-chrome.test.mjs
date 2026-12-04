@@ -561,6 +561,7 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
     assert.equal(existsSync(freshCopy.userDataDir), false);
     assert(existsSync(join(source, 'Default', 'Preferences')));
 
+    phase('exercise pooled page isolation, queueing and dedicated capacity');
     const served = spawn(process.execPath, [bin, 'serve', '--headless', '--max-tabs', '2', '--until-stdin-closes'],
       { env, stdio: ['pipe', 'pipe', 'inherit'] });
     const servedExit = once(served, 'exit');
@@ -609,8 +610,13 @@ test('supervisor recovery, recording, extensions, profiles and shared browser ca
       lines.close();
       served.stdin.end();
       await servedExit;
+      phase('stop all dedicated browsers and verify profile cleanup');
       await promisify(execFile)(process.execPath, [bin, 'stop', '--all'], { env, timeout: 45_000 });
       assert.deepEqual((await supervisorRequest(path, 'daemon.status')).sessions, []);
+      for (const { pid, userDataDir } of dedicated) {
+        assert.equal(inspectProcess(pid), null);
+        assert(!existsSync(userDataDir));
+      }
     }
 
     const autoRecovered = JSON.parse((await cli(['start', '--headless'])).stdout);

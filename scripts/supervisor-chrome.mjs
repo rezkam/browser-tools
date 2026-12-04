@@ -18,6 +18,7 @@ import { chromeSessionEnv, supervisorSocketPath } from './supervisor-ipc.mjs';
 import { trySupervisorLock } from './supervisor-lock.mjs';
 
 const timeoutForStart = 20_000;
+const profileReleaseGraceMs = 8_000;
 const maxUnanchoredMs = 2 * 60 * 60_000;
 async function requireHeadlessUserAgent(chromeBin, env, signal) {
   const message = 'Cannot determine Chrome version; refusing headless launch';
@@ -205,8 +206,9 @@ export async function createChromeManager({ root, supervisor }) {
     }
     if (state(record) !== 'exited') throw new Error('Chrome exit could not be verified');
     // Renderer and utility processes can briefly outlive the browser process.
-    // A profile argument alone can prevent deletion, but never authorizes a signal.
-    const profileDeadline = performance.now() + 2000;
+    // Several Chrome instances may be shutting down concurrently on a slow
+    // host. A profile argument can prevent deletion but never authorizes a signal.
+    const profileDeadline = performance.now() + profileReleaseGraceMs;
     while (processSnapshot().some((candidate) => usesLaunchProfile(record, candidate))) {
       if (performance.now() >= profileDeadline) throw new Error('Chrome profile release could not be verified');
       await delay(50);
