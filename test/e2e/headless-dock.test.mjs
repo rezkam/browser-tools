@@ -1,11 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { hasLaunchArguments, inspectProcess, launchMarker } from '../../scripts/supervisor-process.mjs';
+import { supervisorSocketPath } from '../../scripts/supervisor-ipc.mjs';
 
 const BIN = fileURLToPath(new URL('../../bin/browser-tools.mjs', import.meta.url));
 
@@ -35,14 +39,14 @@ function runBrowserTools(args, env, { allowFailure = false } = {}) {
   });
 }
 
-test('public headless app launch excludes Chrome from macOS Dock recents', { timeout: 30000, skip: process.platform !== 'darwin' }, async () => {
+test('supervised headless macOS launch invokes the Dock-recents opt-out helper (launcher fixture)', { timeout: 30000, skip: process.platform !== 'darwin' }, async () => {
   const workspace = mkdtempSync(join(tmpdir(), 'browser-tools-headless-dock-e2e-'));
   const appDir = join(workspace, 'Fake Chrome.app');
   const chromeBin = join(appDir, 'Contents', 'MacOS', 'Fake Chrome');
   const binDir = join(workspace, 'bin');
   const osascriptBin = join(binDir, 'osascript');
   const launcherArgsFile = join(workspace, 'launcher-args');
-  const port = 65423;
+  const shellQuote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
   mkdirSync(join(appDir, 'Contents', 'MacOS'), { recursive: true });
   mkdirSync(binDir);
 
@@ -75,26 +79,28 @@ process.on('SIGINT', stop);
 `, { mode: 0o755 });
 
   writeFileSync(osascriptBin, `#!/bin/sh
-printf '%s\\n' "$@" > "$BROWSER_TOOLS_TEST_LAUNCHER_ARGS_FILE"
+printf '%s\\n' "$@" > ${shellQuote(launcherArgsFile)}
 shift 4
-"$BROWSER_TOOLS_CHROME_BIN" "$@" >/dev/null 2>&1 &
+${shellQuote(chromeBin)} "$@" >/dev/null 2>&1 &
 printf '%s\\n' "$!"
 `, { mode: 0o755 });
 
   const env = {
     ...process.env,
     PATH: `${binDir}:${process.env.PATH}`,
-    BROWSER_TOOLS_OWNER_TOKEN: randomUUID(),
+    BROWSER_TOOLS_LEGACY: '',
+    BROWSER_TOOLS_SESSION: '',
+    BROWSER_TOOLS_BROWSER: '',
     BROWSER_TOOLS_CACHE_DIR: join(workspace, 'cache'),
     BROWSER_TOOLS_CONFIG_DIR: join(workspace, 'config'),
     BROWSER_TOOLS_CHROME_BIN: chromeBin,
-    BROWSER_TOOLS_TEST_LAUNCHER_ARGS_FILE: launcherArgsFile,
   };
-  let started = false;
   try {
-    const result = await runBrowserTools(['start', '--headless', '--port', String(port)], env);
-    assert.match(result.stdout, /Chrome ready.*headless/);
-    started = true;
+    const result = await runBrowserTools(['start', '--headless'], env);
+    const started = JSON.parse(result.stdout);
+    assert.ok(started.id);
+    assert.ok(started.port > 0);
+    assert.ok(started.pid > 1);
     assert.ok(existsSync(launcherArgsFile), 'headless macOS app launch must use the native workspace launcher');
     const launcherArgs = readFileSync(launcherArgsFile, 'utf-8').trim().split('\n');
     assert.deepEqual(launcherArgs.slice(0, 2), ['-l', 'JavaScript']);
@@ -106,9 +112,71 @@ printf '%s\\n' "$!"
       'the native launcher must explicitly opt out of Dock recents',
     );
   } finally {
-    if (started) {
-      await runBrowserTools(['stop', '--clean', '--port', String(port)], env, { allowFailure: true });
+    try {
+      const stopped = await runBrowserTools(['daemon', 'stop'], env, { allowFailure: true });
+      if (stopped.code !== 0) assert.match(stopped.stderr, /ENOENT/);
+    } finally { rmSync(workspace, { recursive: true, force: true }); }
+  }
+});
+
+const nativeChrome = process.env.BROWSER_TOOLS_NATIVE_MAC_CHROME;
+test('native macOS NSWorkspace Chrome survives daemon restart and stops with its verified identity', {
+  skip: process.platform !== 'darwin' || !nativeChrome,
+  timeout: 120_000,
+}, async (t) => {
+  const chromeBin = realpathSync(nativeChrome);
+  assert(isAbsolute(nativeChrome) && /\.app\/Contents\/MacOS\/[^/]+$/.test(chromeBin), 'Specify the executable inside a real Chrome app bundle');
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'bt-native-mac-')));
+  const env = {
+    ...process.env,
+    PATH: `/usr/bin:/bin:/usr/sbin:/sbin:${process.env.PATH ?? ''}`,
+    BROWSER_TOOLS_CACHE_DIR: join(workspace, 'state'),
+    BROWSER_TOOLS_CONFIG_DIR: join(workspace, 'config'),
+    BROWSER_TOOLS_CHROME_SOURCE_DIR: join(workspace, 'unused-source'),
+    BROWSER_TOOLS_CHROME_BIN: chromeBin,
+    BROWSER_TOOLS_SESSION: '',
+    BROWSER_TOOLS_BROWSER: '',
+  };
+  const socket = supervisorSocketPath({ env });
+  const run = async (...args) => (await runBrowserTools(args, env)).stdout;
+  const server = createServer((request, response) => {
+    response.writeHead(200, { 'content-type': 'text/html' });
+    response.end('<title>Native workspace fixture</title>');
+  }).listen(0, '127.0.0.1');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, 'listening');
+  let clean = false;
+  try {
+    const initial = JSON.parse(await run('daemon', 'start'));
+    const started = JSON.parse(await run('start', '--headless', '--anchor-pid', String(process.pid)));
+    const original = inspectProcess(started.pid);
+    assert(original?.startIdentity);
+    assert.notEqual(original.parentPid, initial.pid, 'NSWorkspace launch is not a child of the daemon');
+    assert(hasLaunchArguments({ id: started.browserId, marker: launchMarker(started.browserId),
+      port: started.port, userDataDir: started.userDataDir }, original));
+    await run('nav', `http://127.0.0.1:${server.address().port}/`, '--session', started.id);
+    const daemon = inspectProcess(initial.pid);
+    assert(daemon?.startIdentity);
+    process.kill(initial.pid, 'SIGKILL');
+    const deadline = performance.now() + 5000;
+    while (inspectProcess(initial.pid)?.startIdentity === daemon.startIdentity && performance.now() < deadline) await delay(50);
+    assert.notEqual(inspectProcess(initial.pid)?.startIdentity, daemon.startIdentity);
+    const recovered = JSON.parse(await run('daemon', 'status'));
+    assert.notEqual(recovered.pid, initial.pid);
+    assert.deepEqual(recovered.sessions.map(({ id, browser }) => [id, browser.pid]), [[started.id, started.pid]]);
+    assert.equal(inspectProcess(started.pid)?.startIdentity, original.startIdentity);
+    assert.match(await run('eval', 'document.title', '--session', started.id), /Native workspace fixture/);
+    assert.deepEqual(JSON.parse(await run('daemon', 'stop')), { stopped: true });
+    assert.notEqual(inspectProcess(started.pid)?.startIdentity, original.startIdentity);
+    assert(!existsSync(started.userDataDir));
+    clean = true;
+  } finally {
+    if (!clean && existsSync(socket)) {
+      const stopped = await runBrowserTools(['daemon', 'stop'], env, { allowFailure: true });
+      if (stopped.code !== 0) t.diagnostic(`Unverified fixture shutdown; retained state at ${workspace}`);
+      else clean = true;
     }
-    rmSync(workspace, { recursive: true, force: true });
+    if (clean) rmSync(workspace, { recursive: true, force: true });
+    else t.diagnostic(`Fixture state retained at ${workspace}`);
   }
 });

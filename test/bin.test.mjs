@@ -1,15 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { supervisorSocketPath } from '../scripts/supervisor-ipc.mjs';
+
 const BIN = fileURLToPath(new URL('../bin/browser-tools.mjs', import.meta.url));
 
 function run(args, env = {}) {
-  return spawnSync(process.execPath, [BIN, ...args], { encoding: 'utf-8', env: { ...process.env, ...env } });
+  return spawnSync(process.execPath, [BIN, ...args], { encoding: 'utf-8', env: { ...process.env, BROWSER_TOOLS_SESSION: '', BROWSER_TOOLS_LEGACY: '1', ...env } });
 }
 
 test('no command prints usage to stderr and exits non-zero', () => {
@@ -51,13 +53,17 @@ test('network capture commands expose actionable no-argument usage', () => {
   }
 });
 
-test('HAR and CDP status commands do not require a running browser', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'bin-network-status-test-'));
+test('all recorders require a supervised session even when the legacy browser switch is set', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bin-recorder-status-test-'));
   try {
-    for (const [command, kind] of [['record-har', 'har'], ['record-cdp', 'cdp']]) {
+    for (const command of ['record-har', 'record-cdp', 'record-gif']) {
       const result = run([command, 'status', '--port', '9222', '--json'], { BROWSER_TOOLS_CACHE_DIR: tmp });
-      assert.equal(result.status, 0);
-      assert.deepEqual(JSON.parse(result.stdout), { recording: false, kind, port: 9222 });
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /Deprecated port/);
+      assert.match(result.stderr, /No browser for this process anchor/);
+      const worker = run([command, 'worker'], { BROWSER_TOOLS_CACHE_DIR: tmp });
+      assert.equal(worker.status, 1);
+      assert.match(worker.stderr, new RegExp(`Usage: browser-tools ${command}`));
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -70,49 +76,55 @@ test('review-gif without a GIF path prints usage and exits non-zero', () => {
   assert.match(result.stderr, /Usage: browser-tools review-gif <meaningful\.gif>/);
 });
 
-test('record-gif start rejects a generic output name through the public CLI', () => {
-  const result = run(['record-gif', 'start', '--output', 'recording.gif'], {
-    BROWSER_TOOLS_OWNER_TOKEN: 'gif-name-validation-test',
+test('default status ignores a deprecated port and does not select a legacy browser', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bin-default-status-'));
+  try {
+    const result = run(['status', '--port=9222', '--json'], { BROWSER_TOOLS_CACHE_DIR: tmp });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout), []);
+    assert.match(result.stderr, /Deprecated port/);
+    const screenshot = run(['screenshot'], { BROWSER_TOOLS_CACHE_DIR: tmp });
+    assert.equal(screenshot.status, 1);
+    assert.match(screenshot.stderr, /No browser for this process anchor/);
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('stop --status reads an empty root without starting a daemon', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bin-stop-status-'));
+  try {
+    const env = { BROWSER_TOOLS_CACHE_DIR: tmp, BROWSER_TOOLS_BROWSER: '' };
+    for (const flags of [['stop', '--status'], ['session', 'stop', '--status', '--json']]) {
+      const result = run(flags, env);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout), []);
+    }
+    const stream = run(['status', '--stream'], env);
+    assert.equal(stream.status, 0, stream.stderr);
+    assert.equal(stream.stdout, '{"count":0}\n');
+    const mixed = run(['status', '--stream', '--json'], env);
+    assert.equal(mixed.status, 1);
+    assert.match(mixed.stderr, /Use --stream for global status/);
+    for (const flag of ['--clean', '--all']) {
+      const result = run(['stop', flag, '--status'], env);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /Unknown option/);
+    }
+    assert(!existsSync(supervisorSocketPath({ env })));
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('page scripts cannot use a deprecated owner token as a session selector', () => {
+  const script = fileURLToPath(new URL('../scripts/eval.mjs', import.meta.url));
+  const direct = spawnSync(process.execPath, [script, 'document.title', '--port', '9222'], {
+    encoding: 'utf8', env: { ...process.env, BROWSER_TOOLS_SESSION: '', BROWSER_TOOLS_OWNER_TOKEN: 'fixture-token' },
   });
+  assert.equal(direct.status, 1);
+  assert.match(direct.stderr, /No supervised session selected/);
+});
+
+test('start parses only supervised options even when the old switch is set', () => {
+  const result = run(['start', '--port', '65407', '--agent-id', 'obsolete', '--anchor-pid', '0']);
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /too generic.*login_process\.gif/);
-});
-
-test('record-gif status dispatches without requiring a running browser', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'bin-gif-status-test-'));
-  try {
-    const result = run(['record-gif', 'status', '--port', '9222', '--json'], { BROWSER_TOOLS_CACHE_DIR: tmp });
-    assert.equal(result.status, 0);
-    assert.deepEqual(JSON.parse(result.stdout), { recording: false, port: 9222 });
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('status dispatches to scripts/status.mjs and reports no managed instance in an isolated cache dir', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'bin-status-test-'));
-  try {
-    const result = run(['status', '--port', '9222', '--json'], { BROWSER_TOOLS_CACHE_DIR: tmp });
-    assert.equal(result.status, 0);
-    assert.deepEqual(JSON.parse(result.stdout), { running: false, port: 9222 });
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test('start stamps a CLI owner so a command-line launch is never unowned', () => {
-  const tmp = mkdtempSync(join(tmpdir(), 'bin-start-owner-test-'));
-  try {
-    // A missing binary stops the launch just after the owner check, so no browser is started.
-    const result = run(['start', '--port', '65407'], {
-      BROWSER_TOOLS_CACHE_DIR: tmp,
-      BROWSER_TOOLS_CHROME_BIN: join(tmp, 'missing-chrome'),
-      BROWSER_TOOLS_OWNER_ID: '',
-    });
-    assert.equal(result.status, 1);
-    assert.doesNotMatch(result.stderr, /without an owner id/i, 'the CLI must supply its own owner id');
-    assert.match(result.stderr, /Chrome binary not found/);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
+  assert.match(result.stderr, /Deprecated port/);
+  assert.match(result.stderr, /Invalid --anchor-pid/);
 });

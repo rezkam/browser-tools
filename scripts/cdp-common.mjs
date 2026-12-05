@@ -8,7 +8,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, extname, parse, resolve } from 'node:path';
-import { activePage, connectBrowser } from './browser-control.mjs';
+import { activePage } from './browser-control.mjs';
+import { withCliSession } from './session.mjs';
 
 export const HAR_RESOURCE_TYPES = [
   'Document',
@@ -295,15 +296,11 @@ export function writePrivateJson(file, value) {
   }
 }
 
-export async function withPageCdpSession(port, ownerToken, callback) {
-  const browser = await connectBrowser(port, { ownerToken });
-  let session;
-  try {
+export function withPageCdpSession(callback) {
+  return withCliSession(async (browser) => {
     const page = await activePage(browser);
-    session = await page.createCDPSession();
-    return await callback({ browser, page, session });
-  } finally {
-    if (session && !session.detached) await session.detach().catch(() => {});
-    browser.disconnect();
-  }
+    const session = await page.createCDPSession();
+    try { return await callback({ browser, page, session }); }
+    finally { if (!session.detached) await session.detach().catch(() => {}); }
+  });
 }

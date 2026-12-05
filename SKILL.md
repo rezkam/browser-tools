@@ -6,7 +6,7 @@ compatibility: "Requires the @rezkam/browser-tools npm package (npm install -g @
 
 # Browser Tools
 
-Browser Tools is the generic managed Chrome layer. It launches a sandboxed Chrome, copies selected profile state when needed, protects each browser with an owner token, and exposes a safe CLI for browser control.
+Browser Tools is the generic managed Chrome layer. It launches a sandboxed Chrome, copies selected profile state when needed, tracks each browser in a supervised session, and exposes a safe CLI for browser control.
 
 Use Browser Tools for general browser work. Use specialist skills for domain workflows such as finance data.
 
@@ -30,15 +30,17 @@ brew install ffmpeg
 
 ```bash
 browser-tools start
-export BROWSER_TOOLS_OWNER_TOKEN="<owner token from start output>"
-browser-tools nav https://example.com --port <reported port>
-browser-tools eval 'document.title' --port <reported port>
-browser-tools screenshot --full --port <reported port>
-browser-tools status --port <reported port>
-browser-tools stop --port <reported port>
+export BROWSER_TOOLS_SESSION="<id from start output>"
+browser-tools nav https://example.com
+browser-tools eval 'document.title'
+browser-tools screenshot --full
+browser-tools status
+browser-tools stop
 ```
 
-Every `browser-tools` subcommand dispatches to the package's `scripts/` sources unchanged; there are no separate root-level compatibility wrappers.
+Browser control commands dispatch to the package's `scripts/` sources; there are no separate root-level compatibility wrappers.
+
+When no session selector is set, page and recording commands and `stop` resolve the sole session for their supervising process. They do not search past that process for a parent agent's session. Use `--session <id>` or `BROWSER_TOOLS_SESSION` for handoffs, ambiguous matches, or invocations without a suitable anchor. Set `--anchor-pid <pid>` on start to choose a long-lived process explicitly. To install a trusted local extension on launch, add `--extension <directory>`. Inspect the supervisor with `browser-tools daemon status` or stop it with `browser-tools daemon stop`.
 
 ## Browser Control
 
@@ -47,11 +49,12 @@ Every `browser-tools` subcommand dispatches to the package's `scripts/` sources 
 | Configure private Browser Tools config | `browser-tools config profiles`, `browser-tools config active-profiles`, `browser-tools config task-profile set <task> --profile "<alias>"` |
 | Start Chrome | `browser-tools start`, `browser-tools start --profile "<Chrome profile folder or local alias>"`, `browser-tools start --task <task>`, or `browser-tools start --headless` |
 | Start with a trusted unpacked extension | `browser-tools start --headless --extension /absolute/path/to/extension` |
-| Load or update an extension | `browser-tools extensions load <directory> --port <n>`, `browser-tools extensions update <directory> --port <n>` |
-| Check status | `browser-tools status`, `browser-tools status --port <n> --json` |
+| Load or update an extension | `browser-tools extensions load <directory>`, `browser-tools extensions update <directory>` |
+| Check status | `browser-tools status`, `browser-tools status --session <id> --json` |
 | Stop Chrome | `browser-tools stop --clean` |
-| List running managed browsers | `browser-tools stop --status` |
-| Sweep leftover browsers and clones | `browser-tools stop --reap --dry-run`, then `browser-tools stop --prune` |
+| List managed sessions | `browser-tools daemon status` |
+| Stop every session | `browser-tools stop --all` |
+| Prune expired clones and default screenshots | `browser-tools gc` |
 | Navigate | `browser-tools nav https://example.com` |
 | Evaluate JavaScript | `browser-tools eval 'document.title'` |
 | Screenshot | `browser-tools screenshot --full` |
@@ -71,16 +74,16 @@ Every `browser-tools` subcommand dispatches to the package's `scripts/` sources 
 
 Read [browser-control.md](references/browser-control.md) when you need profile names, private config behavior, port behavior, GIF recording options, DOM picking controls, directory defaults, or implementation details.
 
-Connections use pinned Rebrowser Puppeteer, which reduces particular automation signals but does not guarantee undetectability or provider access. Because that backend does not send `Runtime.enable`, `page.on('console')` and `page.on('pageerror')` receive nothing. Keep that protection on: read page state with `page.evaluate` or report through `exposeFunction` instead. Extension commands require the matching owner token and a browser started with `--extension` or `--extension-debugging`. An update reloads the same trusted directory without uninstalling, preserving identity and settings. Browser Tools verifies that a service worker of the loaded version activated, and fails the load or update when the worker script does not start, but does not fetch extension releases or validate application-specific rule freshness; retain the application's trusted updater and rule checks.
+Connections use pinned Rebrowser Puppeteer, which reduces particular automation signals but does not guarantee undetectability or provider access. Because that backend does not send `Runtime.enable`, `page.on('console')` and `page.on('pageerror')` receive nothing. Keep that protection on: read page state with `page.evaluate` or report through `exposeFunction` instead. Extension commands require a supervised browser started with `--extension` or `--extension-debugging`. An update reloads the same trusted directory without uninstalling, preserving identity and settings. Browser Tools verifies that a service worker of the loaded version activated, and fails the load or update when the worker script does not start, but does not fetch extension releases or validate application-specific rule freshness; retain the application's trusted updater and rule checks.
 
 ## Visual interaction recording
 
 When performing multi-step browser interactions, a GIF might be helpful to see what is happening and keep the full interaction visually clear. Use GIF recording when the user wants visual inspection or when seeing the sequence will make verification easier. Record the active tab selected at start:
 
 ```bash
-browser-tools record-gif start --output "$PWD/login_process.gif" --port <reported port>
+browser-tools record-gif start --output "$PWD/login_process.gif"
 # Perform the browser actions.
-browser-tools record-gif stop --port <reported port>
+browser-tools record-gif stop
 ```
 
 For every recording, follow these rules because the first and final states need enough screen time to be understandable:
@@ -97,11 +100,11 @@ browser-tools review-gif "$PWD/login_process.gif"
 
 Read the generated contact-sheet PNG and confirm that it shows the initial state, the important action states, and the final state. If the first or final state is unclear, repeat the recording with longer `--pre-roll-ms` or `--post-roll-ms`. The review command also writes JSON metadata with frame count, duration, frame rate, dimensions, and sampling details under the GIF's `.gif-review/` directory. The review directory is owner-only `0700`, and the contact sheet and metadata are owner-only `0600`.
 
-The default recording safety limit is 120 seconds. Use `browser-tools record-gif status --port <reported port> --json` to inspect a recorder that may still be running.
+The default recording safety limit is 120 seconds. Use `browser-tools record-gif status --json` to inspect a recorder that may still be running.
 
 ## Network capture and CDP
 
-Use the network tools when an agent needs to observe a browser interaction and then understand how to reproduce its HTTP behavior. All live capture and CDP commands require the same `BROWSER_TOOLS_OWNER_TOKEN` and reported port as other Browser Control commands.
+Use the network tools to inspect HTTP behavior during a browser interaction. Live capture and CDP commands use the same session routing as other Browser Control commands: process anchor, `--session <id>`, or `BROWSER_TOOLS_SESSION`.
 
 ### Record and extract an interaction
 
@@ -112,12 +115,11 @@ browser-tools record-har start \
   --output "$PWD/checkout_api_network.har" \
   --preset api \
   --resource-type XHR,Fetch \
-  --url-pattern '**/api/**' \
-  --port <reported port>
+  --url-pattern '**/api/**'
 
 # Perform the browser interaction.
 
-browser-tools record-har stop --port <reported port>
+browser-tools record-har stop
 browser-tools extract-har "$PWD/checkout_api_network.har" \
   --output "$PWD/checkout_api_recipe.json"
 ```
@@ -137,12 +139,11 @@ browser-tools record-cdp start \
   --output "$PWD/checkout_network_events.jsonl" \
   --domain Network \
   --event 'Network.*' \
-  --exclude-event Network.dataReceived \
-  --port <reported port>
+  --exclude-event Network.dataReceived
 
 # Perform the browser interaction.
 
-browser-tools record-cdp stop --port <reported port>
+browser-tools record-cdp stop
 ```
 
 Use repeated `--domain`, `--event`, and `--exclude-event` options for precise control. For domains without `Domain.enable`, use `--skip-enable <domain>` and an owner-approved `--setup` CDP command. Raw event payloads are unredacted by default. Add `--redact` when exact protocol values are not needed.
@@ -151,8 +152,7 @@ Use repeated `--domain`, `--event`, and `--exclude-event` options for precise co
 
 ```bash
 browser-tools cdp call Runtime.evaluate \
-  --params '{"expression":"document.title","returnByValue":true}' \
-  --port <reported port>
+  --params '{"expression":"document.title","returnByValue":true}'
 ```
 
 Prefer `--params-file` when parameters contain sensitive values, because command arguments can be visible in process listings. Direct results are raw by default. Add `--redact` to filter sensitive-looking fields. Known methods that bypass managed-browser lifecycle safety, including `Browser.close`, are blocked.
@@ -161,7 +161,7 @@ Capture is tied to the active tab selected at `start`. If an interaction moves t
 
 ## Package details
 
-`@rezkam/browser-tools` also exposes the browser control module for direct programmatic import: `import { connectBrowser } from '@rezkam/browser-tools'`. See [README.md](README.md) for the npm-consumer-facing documentation, including the full CLI subcommand reference.
+`@rezkam/browser-tools` also exposes the browser control module for direct programmatic import: `import { connectSession } from '@rezkam/browser-tools/session.mjs'`. See [README.md](README.md) for the npm-consumer-facing documentation, including the full CLI subcommand reference.
 
 ## Defaults
 
@@ -171,14 +171,13 @@ Capture is tied to the active tab selected at `start`. If an interaction moves t
 - If cookies must be current, start with `--sync` or restart with `--sync` after a login mismatch.
 - The clone excludes the Google identity by default. Cookies for the whole Google ecosystem (google.com and its services like Gmail, Drive, Docs, Photos, Play, Cloud, Gemini, plus YouTube and related Google domains) and the Google OAuth token are stripped from the copy, so a live clone cannot log your main Chrome out of Google. All other site logins are kept. Add `--include-google` only for Google-backed workflows (for example ai-chat's Gemini), which re-introduces that logout risk.
 - Add `--headless` to run without opening a browser window when the task needs no user interaction. It runs the full browser (profile and extensions still load), so navigation, evaluation, scraping, and screenshots behave the same. On macOS, a headless launch opts out of Dock recents instead of adding another Chrome icon. Headless presents the normal Chrome User-Agent instead of `HeadlessChrome` so a Google-signed-in clone does not trip session-theft protection and log the source profile out. Headless also reports `navigator.webdriver` as false and a 1920x1080 screen with a 1920x1040 window instead of Chrome's 800x600 default. Headless is set at start time; to change it, stop with `--clean` and start again.
-- If the default port is busy, `browser-tools start` auto-allocates another port and creates a separate per-port sandbox profile copy. Use the reported port for follow-up commands.
-- Each start owns the browser with an owner token. Export the printed token as `BROWSER_TOOLS_OWNER_TOKEN` for follow-up commands. Avoid passing user-supplied tokens with `--owner-token` because command-line arguments can be visible to other local users through process listings.
-- Every managed browser must have an owner id, so a start can never produce a browser nothing can stop. Library callers pass `ownerId`; a command-line start stamps `cli` when none is given. A browser that nothing owns is reclaimable immediately. An owned browser becomes reclaimable only after it has run for two hours and its recorded launcher process has exited. Every start runs this reap before enforcing the browser cap. A browser with a live launcher remains protected regardless of age, and direct owner-controlled stop and connection commands still require the matching token.
+- The supervisor chooses a free loopback port and owns launch, tracking, and shutdown. Select by session ID, not port. If a session has multiple browsers, commands default to the newest one; use `--browser <id>` to select another.
+- A confirmed anchor exit triggers cleanup. Headless sessions default to a 15-minute idle timeout; headed sessions with a verified live anchor have no idle timeout by default. Dedicated sessions without a verifiable anchor have a two-hour lifetime limit.
 - Open new browser tabs in the background with `browser.newPage({ background: true })` so automation does not steal OS focus from the user. Do not call `page.bringToFront()` unless the user explicitly asks to see or interact with that tab.
 - Set a screen size with `--viewport <width>x<height> [--mobile] [--scale <n>]` on `screenshot`, `eval`, or `nav`. The size lasts for that one command, so pass it to every command that should see it. Never set it with `browser-tools cdp call Emulation.setDeviceMetricsOverride`: Chrome drops that override when the call returns, and the next command silently sees a desktop page. `screenshot` prints the image size on stderr and fails when a viewport capture does not match the requested size.
 - In library code, capture with `capturePage(page, { viewport, fullPage, selector })` from `@rezkam/browser-tools/viewport.mjs`. Puppeteer's `elementHandle.screenshot()` never finishes on a background tab, and `page.screenshot()` ignores the scale of a size set on another CDP session.
 - For multi-step visual recordings, always capture extra frames before and after actions, always use an action-specific GIF filename, then inspect the `review-gif` contact sheet for initial, action, and final states.
-- Network and CDP capture must use the managed browser's owner token. Preserve raw evidence by default for debugging, and add `--redact` when exact sensitive values are not needed.
+- Network and CDP capture must use a supervised session. Preserve raw evidence by default for debugging, and add `--redact` when exact sensitive values are not needed.
 - Send useful result data to stdout. Treat stderr as progress and diagnostics.
 
 ## Local config and directories
@@ -201,8 +200,8 @@ Use `--headless` without DISPLAY/WAYLAND_DISPLAY. Keep Chromium sandboxing enabl
 
 ## Gotchas
 
-- The sandboxed Chrome profile is a per-port copy in the configured cache directory, not the live Chrome profile.
-- A copied profile can be stale. If a site where the live Chrome profile is logged in opens as logged out, stop the managed browser with the owner token and `--clean`, then start again with the same profile plus `--sync`.
+- A supervised browser uses an isolated fresh profile or a reusable clone, not the live Chrome profile.
+- A copied profile can be stale. If a site where the live Chrome profile is logged in opens as logged out, stop the managed browser with `--clean`, then start again with the same profile plus `--sync`.
 - Managed Chrome keeps copied profile extensions, extension payloads, and extension state so the sandbox resembles the original profile. Chrome sync stays disabled so the sandbox does not sync mutations back through the browser account.
-- `browser-tools stop` only stops a managed Chrome process launched by `browser-tools start` when the owner token matches. It refuses to kill the main Chrome, another agent's browser, or any reused/manual browser process.
+- `browser-tools stop` closes the selected supervised session. It does not target unmanaged Chrome. Use `stop --browser <id>` to leave other browsers in the session running.
 - Browser Tools commands, GIF recorders, network/CDP captures, and generic extractors must not connect to another agent's browser, a manual browser, or the main Chrome DevTools session.

@@ -9,11 +9,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { guardBrowserProcesses } from '../helpers/browser-reaper.mjs';
 
 const BIN = fileURLToPath(new URL('../../bin/browser-tools.mjs', import.meta.url));
 const TEST_PAGE = `<!doctype html>
@@ -86,7 +87,7 @@ function run(command, args, { env = process.env, binary = false, allowFailure = 
 }
 
 function runBrowserTools(args, env, options = {}) {
-  return run(process.execPath, [BIN, ...args], { env, ...options });
+  return run(process.execPath, [BIN, ...args], { ...options, env });
 }
 
 function listen(server) {
@@ -141,14 +142,17 @@ function isGreen([red, green, blue]) {
   return green > red + 50 && green > blue + 30;
 }
 
-test('public CLI records a complete real-browser interaction as an inspectable GIF', { timeout: 90000 }, async () => {
+test('public CLI records a complete real-browser interaction as an inspectable GIF', { timeout: 90000 }, async (t) => {
   const workspace = mkdtempSync(join(tmpdir(), 'browser-tools-gif-e2e-'));
-  const output = join(workspace, 'profile_settings_update.gif');
-  const ownerToken = randomUUID();
-  let browserPort = null;
+  guardBrowserProcesses(t, workspace, { stateRoots: ['cache'] });
+  const destination = join(workspace, 'nested');
+  const output = join(destination, 'profile_settings_update.gif');
   const env = {
     ...process.env,
-    BROWSER_TOOLS_OWNER_TOKEN: ownerToken,
+    BROWSER_TOOLS_LEGACY: '',
+    BROWSER_TOOLS_OWNER_TOKEN: '',
+    BROWSER_TOOLS_SESSION: '',
+    BROWSER_TOOLS_BROWSER: '',
     BROWSER_TOOLS_CACHE_DIR: join(workspace, 'cache'),
     BROWSER_TOOLS_CONFIG_DIR: join(workspace, 'config'),
     BROWSER_TOOLS_ARTIFACT_DIR: join(workspace, 'artifacts'),
@@ -159,72 +163,76 @@ test('public CLI records a complete real-browser interaction as an inspectable G
   });
 
   let serverOpen = false;
-  let browserStarted = false;
   let recorderStarted = false;
   try {
     const pagePort = await listen(server);
     serverOpen = true;
 
     const start = await runBrowserTools(['start', '--headless'], env);
-    const reportedPort = start.stdout.match(/Chrome ready on :(\d+).*headless/);
-    assert.ok(reportedPort, `start should report the allocated headless browser port, got: ${start.stdout}`);
-    browserPort = Number(reportedPort[1]);
-    browserStarted = true;
+    env.BROWSER_TOOLS_SESSION = JSON.parse(start.stdout).id;
+    assert.ok(env.BROWSER_TOOLS_SESSION, 'start should return a supervised session ID');
 
-    await runBrowserTools(['nav', `http://127.0.0.1:${pagePort}/interaction`, '--port', String(browserPort)], env);
+    await runBrowserTools(['nav', `http://127.0.0.1:${pagePort}/interaction`], env);
     const initialState = await runBrowserTools([
       'eval',
       '({ title: document.title, status: document.querySelector("#status").textContent, background: getComputedStyle(document.body).backgroundColor })',
-      '--port', String(browserPort),
     ], env);
     assert.match(initialState.stdout, /status: Ready/);
     assert.match(initialState.stdout, /background: rgb\(192, 57, 43\)/);
 
+    const generic = await runBrowserTools(['record-gif', 'start', '--output', join(workspace, 'recording.gif')], env, { allowFailure: true });
+    assert.equal(generic.code, 1);
+    assert.match(generic.stderr, /too generic.*login_process\.gif/);
+    mkdirSync(destination);
+    writeFileSync(output, 'previous capture');
+    const existing = await runBrowserTools(['record-gif', 'start', '--output', output], env, { allowFailure: true });
+    assert.equal(existing.code, 1);
+    assert.match(existing.stderr, /already exists.*--overwrite/);
+    assert.equal(readFileSync(output, 'utf8'), 'previous capture');
     const recordStart = await runBrowserTools([
       'record-gif', 'start',
       '--output', output,
-      '--port', String(browserPort),
+      '--overwrite',
       '--fps', '10',
       '--pre-roll-ms', '500',
       '--post-roll-ms', '500',
       '--max-duration', '30',
     ], env);
-    assert.match(recordStart.stdout, /Captured 500ms of pre-action frames/);
-    assert.match(recordStart.stdout, /profile_settings_update\.gif/);
+    const startReport = JSON.parse(recordStart.stdout);
+    assert.equal(startReport.phase, 'recording');
+    assert.equal(startReport.output, output);
     recorderStarted = true;
+    assert.equal(readFileSync(output, 'utf8'), 'previous capture', 'publish only after finalization');
 
     await runBrowserTools([
       'eval',
       '(() => { document.querySelector("#begin").click(); return "begun"; })()',
-      '--port', String(browserPort),
     ], env);
     await new Promise((resolve) => setTimeout(resolve, 450));
     await runBrowserTools([
       'eval',
       '(() => { document.querySelector("#name").value = "Sample User"; document.querySelector("#finish").click(); return document.querySelector("#status").textContent; })()',
-      '--port', String(browserPort),
     ], env);
     await new Promise((resolve) => setTimeout(resolve, 900));
 
-    const status = await runBrowserTools(['record-gif', 'status', '--port', String(browserPort), '--json'], env);
+    const status = await runBrowserTools(['record-gif', 'status', '--json'], env);
     const statusReport = JSON.parse(status.stdout);
     assert.equal(statusReport.recording, true);
     assert.equal(statusReport.status, 'recording');
     assert.equal(statusReport.output, output);
 
     const deniedStop = await runBrowserTools(
-      ['record-gif', 'stop', '--port', String(browserPort)],
-      { ...env, BROWSER_TOOLS_OWNER_TOKEN: randomUUID() },
+      ['record-gif', 'stop', '--session', randomUUID()],
+      env,
       { allowFailure: true },
     );
     assert.equal(deniedStop.code, 1);
-    assert.match(deniedStop.stderr, /owned by another Browser Tools agent/);
-    const statusAfterDeniedStop = await runBrowserTools(['record-gif', 'status', '--port', String(browserPort), '--json'], env);
+    assert.match(deniedStop.stderr, /Session is not open/);
+    const statusAfterDeniedStop = await runBrowserTools(['record-gif', 'status', '--json'], env);
     assert.equal(JSON.parse(statusAfterDeniedStop.stdout).recording, true);
 
-    const recordStop = await runBrowserTools(['record-gif', 'stop', '--port', String(browserPort)], env);
+    const recordStop = await runBrowserTools(['record-gif', 'stop'], env);
     assert.equal(recordStop.stdout.trim(), output);
-    assert.match(recordStop.stderr, /Capturing post-action frames/);
     recorderStarted = false;
 
     const gif = readFileSync(output);
@@ -249,18 +257,18 @@ test('public CLI records a complete real-browser interaction as an inspectable G
     const finalState = await runBrowserTools([
       'eval',
       '({ status: document.querySelector("#status").textContent, background: getComputedStyle(document.body).backgroundColor })',
-      '--port', String(browserPort),
     ], env);
     assert.match(finalState.stdout, /status: Complete: Sample User/);
     assert.match(finalState.stdout, /background: rgb\(23, 143, 85\)/);
   } finally {
-    if (recorderStarted && browserPort !== null) {
-      await runBrowserTools(['record-gif', 'stop', '--port', String(browserPort)], env, { allowFailure: true }).catch(() => {});
+    try {
+      if (recorderStarted) await runBrowserTools(['record-gif', 'stop'], env, { allowFailure: true });
+      if (env.BROWSER_TOOLS_SESSION) await runBrowserTools(['stop', '--clean'], env);
+      const stopped = await runBrowserTools(['daemon', 'stop'], env, { allowFailure: true });
+      if (stopped.code !== 0) assert.match(stopped.stderr, /ENOENT/);
+    } finally {
+      if (serverOpen) await closeServer(server);
+      rmSync(workspace, { recursive: true, force: true });
     }
-    if (browserStarted && browserPort !== null) {
-      await runBrowserTools(['stop', '--clean', '--port', String(browserPort)], env, { allowFailure: true }).catch(() => {});
-    }
-    if (serverOpen) await closeServer(server).catch(() => {});
-    rmSync(workspace, { recursive: true, force: true });
   }
 });

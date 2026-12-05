@@ -2,13 +2,27 @@ import { randomUUID } from 'node:crypto';
 
 // Transport-independent owner of the service, lazy browser, and individual lease lifecycles.
 // Queued leases hold no slot. Allocating leases keep their slot until late resources are disposed.
-export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, log }) {
+export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, log, idleMs }) {
   const waiting = [];
   const held = new Set();
   const allocations = new Set();
   const releases = new Set();
   let service = { phase: 'open' };
   let browser = { phase: 'idle' };
+  let idleTimer;
+
+  function scheduleIdle() {
+    clearTimeout(idleTimer);
+    if (idleMs === undefined || held.size || waiting.length || service.phase !== 'open' || browser.phase !== 'running') return;
+    const running = browser.value;
+    idleTimer = setTimeout(() => {
+      if (browser.phase !== 'running' || browser.value !== running || held.size || waiting.length) return;
+      void stopBrowser(running).catch((error) => {
+        log({ event: 'browser_idle_cleanup_failed', error: error.message });
+        scheduleIdle();
+      });
+    }, idleMs).unref();
+  }
 
   function track(set, task) {
     set.add(task);
@@ -54,6 +68,7 @@ export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, 
             if (lease.cleanup.phase !== 'pending') release(lease);
           }
         });
+        scheduleIdle();
         return running;
       }, (error) => {
         browser = { phase: 'idle' };
@@ -84,6 +99,7 @@ export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, 
   function release(lease) {
     lease.cleanup = { phase: 'disposed' };
     if (held.delete(lease)) pump();
+    scheduleIdle();
   }
 
   function dispose(lease) {
@@ -128,6 +144,7 @@ export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, 
     if (reason !== 'released') write(lease, reason === 'error' ? { error: lease.error } : { ended: reason });
     lease.response.end();
     if (previous === 'active') void dispose(lease);
+    scheduleIdle();
     // An allocating lease is disposed by grant's finally, even if the context arrives after end.
   }
 
@@ -174,6 +191,7 @@ export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, 
       throw error;
     });
     service = { phase: 'closing', result };
+    clearTimeout(idleTimer);
     for (const lease of [...held, ...waiting]) end(lease, 'closed');
     return result;
   }
@@ -188,6 +206,7 @@ export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, 
       response.flushHeaders();
       response.on('close', () => end(lease, 'released'));
       waiting.push(lease);
+      clearTimeout(idleTimer);
       pump();
     },
     close,

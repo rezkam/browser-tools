@@ -7,19 +7,15 @@
  * tab has been held for `tabSeconds`.
  */
 
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createServer, get as httpGet } from 'node:http';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { connectOwnBrowser } from './browser-control.mjs';
+import { chromeSessionEnv, openSupervisorRequest, supervisorRequest, supervisorSocketPath } from './supervisor-ipc.mjs';
+import { ensureSupervisor } from './supervisor-startup.mjs';
 import { createTabPool } from './tab-pool.mjs';
 
 export const DEFAULT_MAX_TABS = 4;
 export const DEFAULT_TAB_SECONDS = 120;
 export const DEFAULT_SAMPLE_SECONDS = 15;
-const CHROME_START_TIMEOUT_MS = 30_000;
-const CHROME_STOP_TIMEOUT_MS = 5_000;
 
 // Everything a fresh profile would start in the background is off: tabs are the only work.
 export const LEAN_CHROME_ARGS = [
@@ -49,10 +45,27 @@ function defaultLog(line) {
   process.stderr.write(`${JSON.stringify(line)}\n`);
 }
 
-export async function serveTabs({
-  chromeBin,
-  chromeArgs = [],
-  headless = false,
+export async function serveTabs({ headless = false, maxTabs, tabSeconds, proxyServer, port, ...unsupported } = {}) {
+  if (Object.keys(unsupported).length) throw new Error('Unsupported supervised broker option; configure Chrome on the daemon instead');
+  const path = supervisorSocketPath();
+  await ensureSupervisor(path);
+  const { socket, result } = await openSupervisorRequest(path, 'pool.serve', {
+    headless, maxTabs, tabSeconds, proxyServer, port, env: chromeSessionEnv(),
+  });
+  const closed = new Promise((resolve) => socket.once('close', resolve));
+  if (socket.destroyed) return { url: result.url, closed: Promise.resolve(), close: async () => {} };
+  let stopping;
+  return { url: result.url, closed, close() {
+    stopping ??= (async () => {
+      try {
+        if (!socket.destroyed) await supervisorRequest(path, 'pool.stop', { id: result.id }, { timeoutMs: 65_000 });
+      } finally { socket.destroy(); }
+    })();
+    return stopping;
+  } };
+}
+
+export async function serveTabTransport({
   proxyServer = null,
   maxTabs = DEFAULT_MAX_TABS,
   tabSeconds = DEFAULT_TAB_SECONDS,
@@ -60,82 +73,19 @@ export async function serveTabs({
   host = '127.0.0.1',
   port = 0,
   log = defaultLog,
+  launchManagedChrome,
+  idleMs,
+  basePath = '',
 }) {
-  if (!chromeBin) throw new Error('chromeBin is required');
+  if (typeof launchManagedChrome !== 'function') throw new TypeError('A supervisor-managed Chrome launcher is required');
   if (!Number.isInteger(maxTabs) || maxTabs < 1) throw new Error('maxTabs must be a positive integer');
   if (!(tabSeconds > 0)) throw new Error('tabSeconds must be positive');
 
-
-  async function launchChrome() {
-    const profile = mkdtempSync(join(tmpdir(), 'browser-tools-tabs-'));
-    const args = [...LEAN_CHROME_ARGS, `--user-data-dir=${profile}`, '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0'];
-    if (headless) args.push('--headless=new');
-    if (proxyServer) {
-      // Chrome sends loopback addresses around a proxy unless told otherwise, and WebRTC around it
-      // over UDP, either of which would let a page reach what the proxy refuses.
-      args.push(`--proxy-server=${proxyServer}`, '--proxy-bypass-list=<-loopback>', '--webrtc-ip-handling-policy=disable_non_proxied_udp');
-    }
-    args.push(...chromeArgs);
-    const child = spawn(chromeBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    child.stderr.on('data', (chunk) => {
-      stderr = (stderr + chunk).slice(-2000);
-    });
-    let processState = { phase: 'starting' };
-    child.once('error', (error) => { processState = { phase: 'failed', error }; });
-    const exited = new Promise((resolve) => child.once('close', (code, signal) => {
-      const previous = processState.phase;
-      if (previous !== 'failed') processState = { phase: 'exited', code, signal };
-      rmSync(profile, { recursive: true, force: true });
-      if (previous === 'running') log({ event: 'browser_exit', code, signal });
-      resolve({ code, signal });
-    }));
-    let browser;
-    try {
-      const portFile = join(profile, 'DevToolsActivePort');
-      const deadline = Date.now() + CHROME_START_TIMEOUT_MS;
-      while (!existsSync(portFile) || readFileSync(portFile, 'utf8').split('\n').length < 2) {
-        if (processState.phase === 'failed') throw processState.error;
-        if (processState.phase === 'exited') throw new Error(`Chrome exited while starting (${processState.signal ?? processState.code}): ${stderr.trim().slice(-500)}`);
-        if (Date.now() > deadline) throw new Error(`Chrome did not start within ${CHROME_START_TIMEOUT_MS}ms`);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      const [cdpPort, path] = readFileSync(portFile, 'utf8').split('\n');
-      const cdpUrl = `ws://127.0.0.1:${cdpPort}${path}`;
-      browser = await connectOwnBrowser(cdpUrl, { targetFilter: () => false });
-      const session = await browser.target().createCDPSession();
-      processState = { phase: 'running' };
-      log({ event: 'browser_start', pid: child.pid });
-      return {
-        child, browser, session, cdpUrl, cdpPort: Number(cdpPort), exited,
-        async close() {
-          if (processState.phase === 'exited' || processState.phase === 'failed') return;
-          processState = { phase: 'stopping' };
-          // Do not let an unresponsive CDP connection prevent the bounded process shutdown.
-          void session.send('Browser.close').catch(() => {});
-          let timer;
-          const stopped = await Promise.race([
-            exited.then(() => true),
-            new Promise((resolve) => { timer = setTimeout(() => resolve(false), CHROME_STOP_TIMEOUT_MS); }),
-          ]);
-          clearTimeout(timer);
-          if (!stopped) { child.kill('SIGKILL'); await exited; }
-          await browser.disconnect().catch(() => {});
-        },
-      };
-    } catch (error) {
-      await browser?.disconnect().catch(() => {});
-      if (processState.phase !== 'exited' && processState.phase !== 'failed') child.kill('SIGKILL');
-      await exited;
-      throw error;
-    }
-  }
-
-  const pool = createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, log });
+  const pool = createTabPool({ launchChrome: launchManagedChrome, maxTabs, tabSeconds, proxyServer, log, idleMs });
 
   const server = createServer((request, response) => {
     const url = new URL(request.url, 'http://broker');
-    if (request.method !== 'GET' || url.pathname !== '/lease') {
+    if (request.method !== 'GET' || url.pathname !== `${basePath}/lease`) {
       response.writeHead(404).end();
       return;
     }
@@ -159,7 +109,8 @@ export async function serveTabs({
 
   const address = server.address();
   return {
-    url: `http://${host}:${address.port}`,
+    url: `http://${host}:${address.port}${basePath}`,
+    get counts() { return pool.counts; },
     get cdpPort() {
       return pool.running?.cdpPort ?? null;
     },

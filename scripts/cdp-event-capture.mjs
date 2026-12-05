@@ -1,5 +1,5 @@
-import { hasFlag, parsePositiveIntegerOption, sleep } from './browser-control.mjs';
-import { createRecordingLifecycle } from './recording-lifecycle.mjs';
+import { hasFlag, parsePositiveIntegerOption } from './browser-control.mjs';
+import { createRecordingLifecycle, waitForCaptureDelay } from './recording-lifecycle.mjs';
 import {
   matchesPatterns,
   optionValues,
@@ -98,6 +98,7 @@ export async function runCdpEventCapture({
   session,
   options,
   shouldStop,
+  expediteSignal,
   writeEvent,
   onPhase = () => {},
 }) {
@@ -140,15 +141,17 @@ export async function runCdpEventCapture({
     await onPhase('recording');
 
     const deadline = Date.now() + options.maxDurationSeconds * 1000;
-    while (lifecycle.phase === 'recording' && !shouldStop() && Date.now() < deadline && eventCount < options.maxEvents) await sleep(100);
+    while (lifecycle.phase === 'recording' && !shouldStop() && !expediteSignal?.aborted && Date.now() < deadline && eventCount < options.maxEvents) {
+      await waitForCaptureDelay(100, expediteSignal);
+    }
     assertHealthy();
     const reason = shouldStop() ? 'requested' : (eventCount >= options.maxEvents ? 'max-events' : 'max-duration');
     lifecycle.transition('post-wait', { reason });
     await onPhase('post-wait', reason);
-    await sleep(options.postWaitMs);
+    await waitForCaptureDelay(options.postWaitMs, expediteSignal);
     assertHealthy();
     lifecycle.transition('completed');
-    return { reason, eventCount };
+    return { reason: expediteSignal?.aborted ? 'anchor-exited' : reason, eventCount };
   } catch (error) {
     if (lifecycle.phase !== 'failed') lifecycle.transition('failed', { error });
     throw error;

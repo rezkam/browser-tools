@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout Repo
@@ -34,8 +34,16 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
-      - name: Run Tests
-        run: npm test
+      - name: Select system Chrome on Ubuntu
+        if: runner.os == 'Linux'
+        run: |
+          chrome=/usr/bin/google-chrome-stable
+          test -x "$chrome"
+          # Preserve the PID with exec, but keep stderr from supervised launches.
+          wrapper="$RUNNER_TEMP/browser-tools-chrome"
+          printf '#!/bin/sh\nexec /usr/bin/google-chrome-stable "$@" 2>>"%s"\n' "$RUNNER_TEMP/browser-tools-chrome.stderr" > "$wrapper"
+          chmod 700 "$wrapper"
+          echo "BROWSER_TOOLS_CHROME_BIN=$wrapper" >> "$GITHUB_ENV"
 
       # NSWorkspace did not expose CDP on the hosted macOS runner.
       # Exercise the supported direct-executable launch here; NSWorkspace routing
@@ -47,8 +55,61 @@ jobs:
           chmod 700 "$RUNNER_TEMP/browser-tools-chrome"
           echo "BROWSER_TOOLS_CHROME_BIN=$RUNNER_TEMP/browser-tools-chrome" >> "$GITHUB_ENV"
 
+      - name: Check that the selected Chrome can render a fresh page
+        timeout-minutes: 1
+        run: |
+          set -o pipefail
+          "$BROWSER_TOOLS_CHROME_BIN" --version
+          profile=$(mktemp -d)
+          trap 'rm -rf -- "$profile"' EXIT
+          "$BROWSER_TOOLS_CHROME_BIN" --headless=new --no-first-run \
+            --user-data-dir="$profile" --dump-dom 'data:text/html,<title>Chrome fixture</title><p>Rendered by Chrome</p>' \
+            | grep -F '<p>Rendered by Chrome</p>'
+
+      - name: Verify the supervised Chrome workflow
+        timeout-minutes: 5
+        run: |
+          args=(--test --test-concurrency=1 test/e2e/platform-smoke.test.mjs)
+          if [ "$RUNNER_OS" = Linux ]; then
+            # Only report diagnostics from supervised launches after preflight.
+            : > "$RUNNER_TEMP/browser-tools-chrome.stderr"
+            xvfb-run -a node "${args[@]}"
+          else
+            node "${args[@]}"
+          fi
+
+      - name: Run unit and real-browser contract tests
+        timeout-minutes: 6
+        run: |
+          args=(--experimental-sqlite --test --test-concurrency=1 test/*.mjs)
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node "${args[@]}"
+          else
+            node "${args[@]}"
+          fi
+
+      - name: Ensure ffmpeg for GIF recording smoke
+        run: |
+          if command -v ffmpeg >/dev/null; then exit 0; fi
+          if [ "$RUNNER_OS" = macOS ]; then brew install ffmpeg; else sudo apt-get update && sudo apt-get install -y ffmpeg; fi
+
       - name: Real sandboxed Chrome smoke
-        run: node --test --test-concurrency=1 test/e2e/platform-smoke.test.mjs test/e2e/extensions.test.mjs test/e2e/viewport.test.mjs
+        timeout-minutes: 8
+        run: |
+          args=(--test --test-concurrency=1 test/e2e/extensions.test.mjs test/e2e/viewport.test.mjs test/e2e/supervisor-chrome.test.mjs test/e2e/supervisor-idle.test.mjs test/e2e/record-gif.test.mjs test/e2e/network-capture.test.mjs test/e2e/headless-dock.test.mjs)
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node "${args[@]}"
+          else
+            node "${args[@]}"
+          fi
+
+      - name: Report Linux Chrome startup errors
+        if: failure() && runner.os == 'Linux'
+        run: |
+          if test -f "$RUNNER_TEMP/browser-tools-chrome.stderr"; then
+            tail -80 "$RUNNER_TEMP/browser-tools-chrome.stderr" |
+              sed -E 's#/(home|tmp|run|proc)/[^[:space:]";,)]*#<runner-path>#g; s#ws://[^[:space:]]+#<devtools-endpoint>#g'
+          fi
 
       - name: Diagnose hosted Chrome launch failure
         if: failure() && runner.os == 'macOS'

@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { guardBrowserProcesses } from '../helpers/browser-reaper.mjs';
 
 const BIN = fileURLToPath(new URL('../../bin/browser-tools.mjs', import.meta.url));
 
@@ -39,7 +40,7 @@ function run(command, args, { env = process.env, allowFailure = false } = {}) {
 }
 
 function runBrowserTools(args, env, options = {}) {
-  return run(process.execPath, [BIN, ...args], { env, ...options });
+  return run(process.execPath, [BIN, ...args], { ...options, env: { ...env, BROWSER_TOOLS_LEGACY: '', BROWSER_TOOLS_BROWSER: '' } });
 }
 
 function listen(server) {
@@ -66,14 +67,21 @@ function requestBody(request) {
 }
 
 async function startBrowser(env) {
-  const started = await runBrowserTools(['start', '--headless'], env);
-  const match = started.stdout.match(/Chrome ready on :(\d+).*headless/);
-  assert.ok(match, `start should report the allocated headless port, got: ${started.stdout}`);
-  return Number(match[1]);
+  const started = await runBrowserTools(['start', '--headless'], { ...env, BROWSER_TOOLS_SESSION: '' });
+  const { id } = JSON.parse(started.stdout);
+  assert.ok(id, 'start should return a supervised session ID');
+  env.BROWSER_TOOLS_SESSION = id;
+  return id;
 }
 
-test('public CLI performs owner-protected CDP calls and blocks lifecycle bypasses', { timeout: 90000 }, async () => {
+async function stopFixture(env) {
+  const stopped = await runBrowserTools(['daemon', 'stop'], env, { allowFailure: true });
+  if (stopped.code !== 0) assert.match(stopped.stderr, /ENOENT/);
+}
+
+test('public CLI scopes CDP calls to a supervised session and blocks lifecycle bypasses', { timeout: 90000 }, async (t) => {
   const workspace = mkdtempSync(join(tmpdir(), 'browser-tools-cdp-call-e2e-'));
+  guardBrowserProcesses(t, workspace, { stateRoots: ['cache'] });
   const ownerToken = randomUUID();
   const env = {
     ...process.env,
@@ -81,9 +89,8 @@ test('public CLI performs owner-protected CDP calls and blocks lifecycle bypasse
     BROWSER_TOOLS_CACHE_DIR: join(workspace, 'cache'),
     BROWSER_TOOLS_CONFIG_DIR: join(workspace, 'config'),
   };
-  let browserPort = null;
   try {
-    browserPort = await startBrowser(env);
+    const sessionId = await startBrowser(env);
 
     const evaluated = await runBrowserTools([
       'cdp', 'call', 'Runtime.evaluate',
@@ -91,7 +98,6 @@ test('public CLI performs owner-protected CDP calls and blocks lifecycle bypasse
         expression: '({ title: document.title, access_token: "call-secret" })',
         returnByValue: true,
       }),
-      '--port', String(browserPort),
     ], env);
     const raw = JSON.parse(evaluated.stdout);
     assert.equal(raw.result.value.title, 'New Tab');
@@ -104,21 +110,20 @@ test('public CLI performs owner-protected CDP calls and blocks lifecycle bypasse
         returnByValue: true,
       }),
       '--redact',
-      '--port', String(browserPort),
     ], env);
     assert.equal(JSON.parse(redacted.stdout).result.value.access_token, '<redacted>');
 
-    const wrongOwner = await runBrowserTools(
-      ['cdp', 'call', 'Runtime.evaluate', '--params', '{"expression":"1"}', '--port', String(browserPort)],
-      { ...env, BROWSER_TOOLS_OWNER_TOKEN: randomUUID() },
+    const wrongSession = await runBrowserTools(
+      ['cdp', 'call', 'Runtime.evaluate', '--params', '{"expression":"1"}', '--session', randomUUID()],
+      env,
       { allowFailure: true },
     );
-    assert.equal(wrongOwner.code, 1);
-    assert.match(wrongOwner.stderr, /owner-token-mismatch/);
+    assert.equal(wrongSession.code, 1);
+    assert.match(wrongSession.stderr, /Session is not open/);
 
     for (const method of ['Browser.close', 'Page.close']) {
       const blocked = await runBrowserTools(
-        ['cdp', 'call', method, '--params', '{}', '--port', String(browserPort)],
+        ['cdp', 'call', method, '--params', '{}'],
         env,
         { allowFailure: true },
       );
@@ -126,18 +131,17 @@ test('public CLI performs owner-protected CDP calls and blocks lifecycle bypasse
       assert.match(blocked.stderr, /blocked.*managed-browser lifecycle safety/i);
     }
 
-    const status = await runBrowserTools(['status', '--port', String(browserPort), '--json'], env);
-    assert.equal(JSON.parse(status.stdout).running, true);
+    const status = await runBrowserTools(['status', '--json'], env);
+    assert.equal(JSON.parse(status.stdout).id, sessionId);
   } finally {
-    if (browserPort !== null) {
-      await runBrowserTools(['stop', '--clean', '--port', String(browserPort)], env, { allowFailure: true }).catch(() => {});
-    }
+    await stopFixture(env);
     rmSync(workspace, { recursive: true, force: true });
   }
 });
 
-test('public CLI records selected CDP events as private explicitly redacted JSONL', { timeout: 90000 }, async () => {
+test('public CLI records selected CDP events as private explicitly redacted JSONL', { timeout: 90000 }, async (t) => {
   const workspace = mkdtempSync(join(tmpdir(), 'browser-tools-cdp-e2e-'));
+  guardBrowserProcesses(t, workspace, { stateRoots: ['cache'] });
   const output = join(workspace, 'checkout_network_events.jsonl');
   const ownerToken = randomUUID();
   const env = {
@@ -157,14 +161,12 @@ test('public CLI records selected CDP events as private explicitly redacted JSON
     response.end('<!doctype html><title>Raw CDP fixture</title>');
   });
 
-  let browserPort = null;
   let serverOpen = false;
-  let recording = false;
   try {
     const pagePort = await listen(server);
     serverOpen = true;
-    browserPort = await startBrowser(env);
-    await runBrowserTools(['nav', `http://127.0.0.1:${pagePort}/`, '--port', String(browserPort)], env);
+    await startBrowser(env);
+    await runBrowserTools(['nav', `http://127.0.0.1:${pagePort}/`], env);
     writeFileSync(output, 'old world-readable capture');
     chmodSync(output, 0o644);
 
@@ -174,10 +176,10 @@ test('public CLI records selected CDP events as private explicitly redacted JSON
       '--domain', 'Network',
       '--event', 'Network.*',
       '--overwrite',
-      '--port', String(browserPort),
-    ], { ...env, BROWSER_TOOLS_OWNER_TOKEN: randomUUID() }, { allowFailure: true });
+      '--session', randomUUID(),
+    ], env, { allowFailure: true });
     assert.equal(deniedStart.code, 1);
-    assert.match(deniedStart.stderr, /owner-token-mismatch/);
+    assert.match(deniedStart.stderr, /Session is not open/);
     assert.equal(readFileSync(output, 'utf-8'), 'old world-readable capture');
 
     const captureStart = await runBrowserTools([
@@ -189,10 +191,8 @@ test('public CLI records selected CDP events as private explicitly redacted JSON
       '--redact',
       '--overwrite',
       '--post-wait-ms', '300',
-      '--port', String(browserPort),
     ], env);
-    assert.match(captureStart.stdout, /CDP capture active/);
-    recording = true;
+    assert.equal(JSON.parse(captureStart.stdout).phase, 'recording');
 
     await runBrowserTools([
       'eval',
@@ -207,14 +207,12 @@ test('public CLI records selected CDP events as private explicitly redacted JSON
         });
         return response.json();
       })()`,
-      '--port', String(browserPort),
     ], env);
 
-    const status = await runBrowserTools(['record-cdp', 'status', '--port', String(browserPort), '--json'], env);
+    const status = await runBrowserTools(['record-cdp', 'status', '--json'], env);
     assert.equal(JSON.parse(status.stdout).recording, true);
-    const captureStop = await runBrowserTools(['record-cdp', 'stop', '--port', String(browserPort)], env);
+    const captureStop = await runBrowserTools(['record-cdp', 'stop'], env);
     assert.equal(captureStop.stdout.trim(), output);
-    recording = false;
 
     assert.equal(statSync(output).mode & 0o777, 0o600);
     const eventText = readFileSync(output, 'utf-8');
@@ -238,19 +236,15 @@ test('public CLI records selected CDP events as private explicitly redacted JSON
       password: '<redacted>',
     });
   } finally {
-    if (recording && browserPort !== null) {
-      await runBrowserTools(['record-cdp', 'stop', '--port', String(browserPort)], env, { allowFailure: true }).catch(() => {});
-    }
-    if (browserPort !== null) {
-      await runBrowserTools(['stop', '--clean', '--port', String(browserPort)], env, { allowFailure: true }).catch(() => {});
-    }
-    if (serverOpen) await closeServer(server).catch(() => {});
+    try { await stopFixture(env); }
+    finally { if (serverOpen) await closeServer(server); }
     rmSync(workspace, { recursive: true, force: true });
   }
 });
 
-test('public CLI captures raw API traffic by default and optionally redacts extracted recipes', { timeout: 90000 }, async () => {
+test('public CLI captures raw API traffic by default and optionally redacts extracted recipes', { timeout: 90000 }, async (t) => {
   const workspace = mkdtempSync(join(tmpdir(), 'browser-tools-har-e2e-'));
+  guardBrowserProcesses(t, workspace, { stateRoots: ['cache'] });
   const output = join(workspace, 'checkout_api_network.har');
   const ownerToken = randomUUID();
   const env = {
@@ -280,14 +274,12 @@ test('public CLI captures raw API traffic by default and optionally redacts extr
     response.end('<!doctype html><title>Network capture fixture</title><h1>Ready</h1>');
   });
 
-  let browserPort = null;
   let serverOpen = false;
-  let recording = false;
   try {
     const pagePort = await listen(server);
     serverOpen = true;
-    browserPort = await startBrowser(env);
-    await runBrowserTools(['nav', `http://127.0.0.1:${pagePort}/`, '--port', String(browserPort)], env);
+    await startBrowser(env);
+    await runBrowserTools(['nav', `http://127.0.0.1:${pagePort}/`], env);
 
     const captureStart = await runBrowserTools([
       'record-har', 'start',
@@ -297,10 +289,8 @@ test('public CLI captures raw API traffic by default and optionally redacts extr
       '--method', 'GET,POST',
       '--capture', 'headers,bodies,timing',
       '--max-body-bytes', '65536',
-      '--port', String(browserPort),
     ], env);
-    assert.match(captureStart.stdout, /HAR capture active/);
-    recording = true;
+    assert.equal(JSON.parse(captureStart.stdout).phase, 'recording');
 
     await runBrowserTools([
       'eval',
@@ -319,20 +309,18 @@ test('public CLI captures raw API traffic by default and optionally redacts extr
         });
         return 'complete';
       })()`,
-      '--port', String(browserPort),
     ], env);
 
     const deniedStop = await runBrowserTools(
-      ['record-har', 'stop', '--port', String(browserPort)],
-      { ...env, BROWSER_TOOLS_OWNER_TOKEN: randomUUID() },
+      ['record-har', 'stop', '--session', randomUUID()],
+      env,
       { allowFailure: true },
     );
     assert.equal(deniedStop.code, 1);
-    assert.match(deniedStop.stderr, /owned by another Browser Tools agent/);
+    assert.match(deniedStop.stderr, /Session is not open/);
 
-    const captureStop = await runBrowserTools(['record-har', 'stop', '--port', String(browserPort)], env);
+    const captureStop = await runBrowserTools(['record-har', 'stop'], env);
     assert.equal(captureStop.stdout.trim(), output);
-    recording = false;
 
     assert.equal(statSync(output).mode & 0o777, 0o600);
     const harText = readFileSync(output, 'utf-8');
@@ -428,13 +416,8 @@ test('public CLI captures raw API traffic by default and optionally redacts extr
     );
     assert.deepEqual(redactedRecipe.requests[1].body.json, { name: 'Ada', password: '<redacted>' });
   } finally {
-    if (recording && browserPort !== null) {
-      await runBrowserTools(['record-har', 'stop', '--port', String(browserPort)], env, { allowFailure: true }).catch(() => {});
-    }
-    if (browserPort !== null) {
-      await runBrowserTools(['stop', '--clean', '--port', String(browserPort)], env, { allowFailure: true }).catch(() => {});
-    }
-    if (serverOpen) await closeServer(server).catch(() => {});
+    try { await stopFixture(env); }
+    finally { if (serverOpen) await closeServer(server); }
     rmSync(workspace, { recursive: true, force: true });
   }
 });
