@@ -3,10 +3,17 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_GIF_POST_ROLL_MS,
   DEFAULT_GIF_PRE_ROLL_MS,
+  ffmpegInstallHint,
   normalizeGifOutputPath,
   parseBoundedNumber,
   recordGifSession,
 } from '../scripts/gif-recorder.mjs';
+
+test('the ffmpeg install hint names a package manager the platform has', () => {
+  assert.match(ffmpegInstallHint('darwin'), /brew install ffmpeg/);
+  assert.match(ffmpegInstallHint('linux'), /apt-get install ffmpeg/);
+  assert.doesNotMatch(ffmpegInstallHint('linux'), /brew/);
+});
 
 test('GIF output requires an action-specific .gif filename', () => {
   const cwd = '/project/artifacts';

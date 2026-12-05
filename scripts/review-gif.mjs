@@ -21,7 +21,7 @@ import { basename, dirname, extname, join, parse, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hasFlag, optionValue, requiredOptionValue } from './browser-control.mjs';
 import { openPrivateFile, writePrivateJson } from './cdp-common.mjs';
-import { parseBoundedNumber } from './gif-recorder.mjs';
+import { ffmpegInstallHint, parseBoundedNumber } from './gif-recorder.mjs';
 
 export const DEFAULT_REVIEW_FPS = 2;
 export const DEFAULT_REVIEW_WIDTH = 480;
@@ -47,7 +47,7 @@ The sampling rate is reduced automatically when needed so the sheet covers the f
 function run(command, args) {
   const result = spawnSync(command, args, { encoding: 'utf-8' });
   if (result.error?.code === 'ENOENT') {
-    throw new Error(`${command} is required for GIF review. Install it with: brew install ffmpeg`);
+    throw new Error(`${command} is required for GIF review. ${ffmpegInstallHint()}`);
   }
   if (result.error) throw new Error(`Could not run ${command}: ${result.error.message}`);
   if (result.status !== 0) {

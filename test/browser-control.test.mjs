@@ -277,6 +277,25 @@ test('profile sync fails fast when rsync exits non-zero', () => {
   }
 });
 
+test('profile sync names rsync when it is not installed', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'browser-profile-sync-no-rsync-test-'));
+  const sourceDir = join(tmp, 'Chrome');
+  const previousPath = process.env.PATH;
+  try {
+    mkdirSync(join(sourceDir, 'Default'), { recursive: true });
+    writeFileSync(join(sourceDir, 'Local State'), JSON.stringify({ profile: { info_cache: { Default: { name: 'Default' } } } }), 'utf-8');
+    process.env.PATH = join(tmp, 'empty-bin');
+
+    assert.throws(
+      () => copyChromeProfile('Default', { sourceDir, destDir: join(tmp, 'chrome-data'), includeGoogle: true }),
+      /Copying a Chrome profile requires rsync\. Install it with/,
+    );
+  } finally {
+    process.env.PATH = previousPath;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('profile sync fails when requested Chrome profile folder is missing', () => {
   const tmp = mkdtempSync(join(tmpdir(), 'browser-profile-sync-missing-test-'));
   const sourceDir = join(tmp, 'Chrome');

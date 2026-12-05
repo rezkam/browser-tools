@@ -624,6 +624,12 @@ export function profileSyncRsyncCommands(profileName, { sourceDir = browserTools
   return commands;
 }
 
+export function packageInstallHint(name, platform = process.platform) {
+  return platform === 'darwin'
+    ? `Install it with: brew install ${name}`
+    : `Install it with your package manager, for example: sudo apt-get install ${name}`;
+}
+
 export function copyChromeProfile(profileName, { sourceDir, destDir, includeGoogle }) {
   const commands = profileSyncRsyncCommands(profileName, { sourceDir, destDir, checkExists: true });
 
@@ -635,6 +641,7 @@ export function copyChromeProfile(profileName, { sourceDir, destDir, includeGoog
   for (const command of commands) {
     mkdirSync(command.dest, { recursive: true, mode: 0o700 });
     const result = spawnSync('rsync', command.args, { stdio: 'inherit' });
+    if (result.error?.code === 'ENOENT') throw new Error(`Copying a Chrome profile requires rsync. ${packageInstallHint('rsync')}`);
     if (result.error) throw result.error;
     if (result.signal) throw new Error(`rsync failed for ${command.item}: terminated by signal ${result.signal}`);
     if (result.status !== 0) throw new Error(`rsync failed for ${command.item}: exit status ${result.status}`);

@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync } from 'node:fs';
 import { basename, extname, parse, resolve } from 'node:path';
-import { optionValue } from './browser-control.mjs';
+import { optionValue, packageInstallHint } from './browser-control.mjs';
 import { createRecordingLifecycle, waitForCaptureDelay } from './recording-lifecycle.mjs';
 
 export const DEFAULT_GIF_FPS = 10;
@@ -70,10 +70,14 @@ export function parseBoundedNumber(value, name, { fallback, min, max, integer = 
   return number;
 }
 
+export function ffmpegInstallHint(platform = process.platform) {
+  return packageInstallHint('ffmpeg', platform);
+}
+
 export function assertFfmpegAvailable() {
   const result = spawnSync('ffmpeg', ['-version'], { encoding: 'utf-8', stdio: 'ignore' });
   if (result.error?.code === 'ENOENT') {
-    throw new Error('GIF recording requires ffmpeg. Install it with: brew install ffmpeg');
+    throw new Error(`GIF recording requires ffmpeg. ${ffmpegInstallHint()}`);
   }
   if (result.error) throw new Error(`Could not run ffmpeg: ${result.error.message}`);
   if (result.status !== 0) throw new Error(`ffmpeg is not usable: exit status ${result.status}`);

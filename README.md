@@ -37,7 +37,8 @@ npx @rezkam/browser-tools <command>
 Browser Tools requires macOS or Linux, installed Google Chrome or Chromium, and Node.js 22.12 or newer. GIF recording and review additionally require `ffmpeg` and `ffprobe`:
 
 ```bash
-brew install ffmpeg
+brew install ffmpeg             # macOS
+sudo apt-get install ffmpeg     # Debian and Ubuntu
 ```
 
 ## Linux

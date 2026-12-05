@@ -129,3 +129,86 @@ jobs:
       - name: macOS hidden app launcher regression
         if: runner.os == 'macOS'
         run: node --test test/e2e/headless-dock.test.mjs
+
+  # Consumers run different Chromium builds, which report their processes differently (Playwright
+  # and distro builds rewrite their command line, Snap wraps its launcher). Every build below must
+  # pass the real-Chrome contract before a release.
+  chrome-builds:
+    name: Chrome build ${{ matrix.build }}
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [google-chrome-stable, playwright-chromium, chrome-for-testing-beta, snap-chromium]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Install the Chrome build
+        run: |
+          set -euo pipefail
+          case "${{ matrix.build }}" in
+            google-chrome-stable) chrome=/usr/bin/google-chrome-stable ;;
+            # The Chromium that Playwright and Patchright install, as production containers run it.
+            playwright-chromium)
+              npm exec --yes -- playwright@1.64.1 install --with-deps chromium
+              chrome=$(find "$HOME/.cache/ms-playwright" -path '*chrome-linux*/chrome' -type f | head -1) ;;
+            # The next Chrome release, so a change in how it reports itself shows up before it ships.
+            chrome-for-testing-beta)
+              chrome=$(npm exec --yes -- @puppeteer/browsers@3 install chrome@beta --path "$RUNNER_TEMP/cft" | tail -1 | awk '{print $2}') ;;
+            # Snap confinement denies /tmp, so scratch, state and artifacts live under home.
+            snap-chromium)
+              sudo snap install chromium
+              chrome=/snap/bin/chromium
+              for dir in tmp state artifacts; do mkdir -p "$HOME/browser-tools-ci/$dir"; done
+              { echo "TMPDIR=$HOME/browser-tools-ci/tmp"
+                echo "BROWSER_TOOLS_CACHE_DIR=$HOME/browser-tools-ci/state"
+                echo "BROWSER_TOOLS_ARTIFACT_DIR=$HOME/browser-tools-ci/artifacts"; } >> "$GITHUB_ENV" ;;
+          esac
+          test -x "$chrome"
+          # Ubuntu restricts the unprivileged user namespaces Chrome's sandbox needs; only Google
+          # Chrome's package allows them. The others run without a sandbox, as in a container.
+          sandbox=''
+          [ "${{ matrix.build }}" = google-chrome-stable ] || [ "${{ matrix.build }}" = snap-chromium ] || sandbox=--no-sandbox
+          wrapper="$RUNNER_TEMP/browser-tools-chrome"
+          printf '#!/bin/sh\nexec %s %s "$@" 2>>"%s"\n' "$chrome" "$sandbox" "$RUNNER_TEMP/browser-tools-chrome.stderr" > "$wrapper"
+          chmod 700 "$wrapper"
+          echo "BROWSER_TOOLS_CHROME_BIN=$wrapper" >> "$GITHUB_ENV"
+
+      - name: Ensure ffmpeg for GIF recording
+        run: command -v ffmpeg >/dev/null || { sudo apt-get update && sudo apt-get install -y ffmpeg; }
+
+      - name: Run the real-Chrome contract
+        timeout-minutes: 10
+        run: test/chrome-compat.sh
+
+      - name: Report Chrome startup errors
+        if: failure()
+        run: |
+          if test -f "$RUNNER_TEMP/browser-tools-chrome.stderr"; then
+            tail -80 "$RUNNER_TEMP/browser-tools-chrome.stderr" |
+              sed -E 's#/(home|tmp|run|proc)/[^[:space:]";,)]*#<runner-path>#g; s#ws://[^[:space:]]+#<devtools-endpoint>#g'
+          fi
+
+  # Production runs Playwright's Chromium in a slim container, as a non-root user without a usable
+  # sandbox, on a virtual display.
+  production-like-container:
+    name: Production-like container
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repo
+        uses: actions/checkout@v6
+
+      - name: Run the real-Chrome contract in the Playwright image
+        timeout-minutes: 15
+        run: |
+          docker run --rm --init --shm-size=1g -e RUN_UID="$(id -u)" -e RUN_GID="$(id -g)" -v "$PWD:/work" -w /work \
+            mcr.microsoft.com/playwright:v1.64.1-noble test/container-compat.sh
