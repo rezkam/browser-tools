@@ -9,6 +9,7 @@
 
 import { readdirSync, readFileSync } from 'node:fs';
 import { createServer, get as httpGet } from 'node:http';
+import { browserToolsChromeBin } from './browser-control.mjs';
 import { chromeSessionEnv, openSupervisorRequest, supervisorRequest, supervisorSocketPath } from './supervisor-ipc.mjs';
 import { ensureSupervisor } from './supervisor-startup.mjs';
 import { createTabPool } from './tab-pool.mjs';
@@ -45,12 +46,13 @@ function defaultLog(line) {
   process.stderr.write(`${JSON.stringify(line)}\n`);
 }
 
-export async function serveTabs({ headless = false, maxTabs, tabSeconds, proxyServer, port, ...unsupported } = {}) {
+export async function serveTabs({ headless = false, maxTabs, tabSeconds, proxyServer, port, noSandbox = false, ...unsupported } = {}) {
   if (Object.keys(unsupported).length) throw new Error('Unsupported supervised broker option; configure Chrome on the daemon instead');
   const path = supervisorSocketPath();
   await ensureSupervisor(path);
   const { socket, result } = await openSupervisorRequest(path, 'pool.serve', {
-    headless, maxTabs, tabSeconds, proxyServer, port, env: chromeSessionEnv(),
+    // The daemon may have been started by another client, so the Chrome this caller resolved travels with it.
+    headless, maxTabs, tabSeconds, proxyServer, port, noSandbox, chromeBin: browserToolsChromeBin(), env: chromeSessionEnv(),
   });
   const closed = new Promise((resolve) => socket.once('close', resolve));
   if (socket.destroyed) return { url: result.url, closed: Promise.resolve(), close: async () => {} };

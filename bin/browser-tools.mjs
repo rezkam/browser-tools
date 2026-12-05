@@ -27,7 +27,7 @@
  *   browser-tools config profiles|active-profiles|task-profile ...
  *   browser-tools daemon run|start|status|stop
  *   browser-tools session start|stop
- *   browser-tools serve [--max-tabs <n>] [--tab-seconds <n>] [--headless] [--proxy-server <url>] [--until-stdin-closes]
+ *   browser-tools serve [--max-tabs <n>] [--tab-seconds <n>] [--headless] [--proxy-server <url>] [--no-sandbox] [--until-stdin-closes]
  */
 
 import { spawnSync } from 'node:child_process';

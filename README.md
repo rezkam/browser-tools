@@ -181,6 +181,8 @@ try {
 - Each tab has a browser context of its own, so tabs share no cookies or storage, and downloads are refused.
 - A tab is taken back after `--tab-seconds` (default 120), and `lease.ended` then settles with `'expired'`. A client that exits gives its tab back, because a lease is an open HTTP request.
 - With `--proxy-server`, every request goes through the proxy, loopback addresses and WebRTC included.
+- `--no-sandbox` starts Chrome without its sandbox, for containers and Linux hosts that restrict unprivileged user namespaces.
+- The broker starts the Chrome its caller resolves (`BROWSER_TOOLS_CHROME_BIN` or config), even when another client started the shared daemon.
 - `--until-stdin-closes` stops the broker, and its Chrome, when the parent holding its stdin goes away.
 - On Linux the broker logs Chrome's memory every 15 seconds as a `browser_memory` JSON line on stderr (proportional set size by process type), and each finished lease as a `tab_lease` line with its wait, hold time and how it ended.
 

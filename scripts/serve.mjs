@@ -8,6 +8,7 @@ export async function runServe(args) {
   const { values } = parseArgs({ args, options: {
     headless: { type: 'boolean' }, 'proxy-server': { type: 'string' }, 'max-tabs': { type: 'string' },
     'tab-seconds': { type: 'string' }, port: { type: 'string' }, 'until-stdin-closes': { type: 'boolean' },
+    'no-sandbox': { type: 'boolean' },
   } });
   const number = (name) => {
     if (values[name] === undefined) return undefined;
@@ -16,7 +17,7 @@ export async function runServe(args) {
   };
   const broker = await serveTabs({
     headless: Boolean(values.headless), proxyServer: values['proxy-server'],
-    maxTabs: number('max-tabs'), tabSeconds: number('tab-seconds'), port: number('port'),
+    maxTabs: number('max-tabs'), tabSeconds: number('tab-seconds'), port: number('port'), noSandbox: Boolean(values['no-sandbox']),
   });
   const done = Promise.withResolvers();
   let stopping;

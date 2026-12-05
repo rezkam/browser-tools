@@ -9,7 +9,8 @@ import { createServer } from 'node:http';
 import { connect as netConnect } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import puppeteer from 'puppeteer-core';
-import { browserToolsChromeBin, connectLeasedTab } from '../scripts/browser-control.mjs';
+import { browserToolsChromeBin, connectLeasedTab, listeningPidsForPort } from '../scripts/browser-control.mjs';
+import { inspectProcess } from '../scripts/supervisor-process.mjs';
 import { leaseTab, serveTabs, serveTabTransport } from '../scripts/tab-broker.mjs';
 import { createChromeManager } from '../scripts/supervisor-chrome.mjs';
 import { createSupervisorPool } from '../scripts/supervisor-pool.mjs';
@@ -213,4 +214,32 @@ test('with a proxy, WebRTC cannot send UDP around it', { skip }, async (t) => {
   }, listener.address().port);
   await new Promise((resolve) => setTimeout(resolve, 1500));
   assert.deepEqual(received, []);
+});
+
+test('the pool launches the Chrome its client resolved, without a sandbox when asked', { skip }, async (t) => {
+  // The daemon's own environment names no usable Chrome; only the client's path can work.
+  const previous = process.env.BROWSER_TOOLS_CHROME_BIN;
+  process.env.BROWSER_TOOLS_CHROME_BIN = join(tmpdir(), 'no-such-chrome');
+  t.after(() => {
+    if (previous === undefined) delete process.env.BROWSER_TOOLS_CHROME_BIN;
+    else process.env.BROWSER_TOOLS_CHROME_BIN = previous;
+  });
+  const served = await broker(t, { chromeBin, noSandbox: true });
+  const lease = await leaseTab(served.url);
+  try {
+    const { browser, page } = await leasedPage(lease);
+    try {
+      await page.goto('data:text/html,<p id=v>served</p>');
+      assert.equal(await page.$eval('#v', (node) => node.textContent), 'served');
+    } finally { await browser.disconnect(); }
+    const [pid] = listeningPidsForPort(served.cdpPort);
+    assert.match(inspectProcess(pid).command, / --no-sandbox( |$)/);
+  } finally { lease.release(); await served.close(); }
+});
+
+test('the pool refuses a relative Chrome path and a non-boolean sandbox option', async () => {
+  const pool = createSupervisorPool({ supervisor: createSupervisor(), chrome: {}, log: () => {} });
+  const signal = new AbortController().signal;
+  await assert.rejects(pool.serve({ chromeBin: 'chrome' }, signal), /absolute Chrome path/);
+  await assert.rejects(pool.serve({ noSandbox: 'yes' }, signal), /no-sandbox/);
 });

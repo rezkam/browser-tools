@@ -12,11 +12,13 @@ export function createSupervisorPool({ supervisor, chrome, sampleSeconds, log })
       if (current?.id === id) await supervisor.close(id);
       return { stopped: true };
     },
-    async serve({ headless = false, maxTabs = DEFAULT_MAX_TABS, tabSeconds = DEFAULT_TAB_SECONDS, proxyServer, port = 0, env }, signal) {
+    async serve({ headless = false, maxTabs = DEFAULT_MAX_TABS, tabSeconds = DEFAULT_TAB_SECONDS, proxyServer, port = 0, noSandbox = false, chromeBin, env }, signal) {
       if (!Number.isInteger(maxTabs) || maxTabs < 1 || maxTabs > DEFAULT_MAX_TABS) throw new RangeError(`maxTabs must be between 1 and ${DEFAULT_MAX_TABS}`);
       if (!Number.isInteger(tabSeconds) || tabSeconds < 1 || tabSeconds > 86400) throw new RangeError('Invalid tab duration');
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid broker port');
       if (typeof headless !== 'boolean') throw new TypeError('Invalid headless option');
+      if (typeof noSandbox !== 'boolean') throw new TypeError('Invalid no-sandbox option');
+      if (chromeBin !== undefined && (typeof chromeBin !== 'string' || !chromeBin.startsWith('/'))) throw new TypeError('Expected an absolute Chrome path');
       const args = LEAN_CHROME_ARGS.filter((arg) => !['--no-first-run', '--no-default-browser-check', '--disable-sync'].includes(arg));
       if (proxyServer !== undefined && proxyServer !== null) {
         const parsed = new URL(proxyServer);
@@ -27,6 +29,8 @@ export function createSupervisorPool({ supervisor, chrome, sampleSeconds, log })
         proxyServer = `${parsed.protocol}//${parsed.host}`;
         args.push(`--proxy-server=${proxyServer}`, '--proxy-bypass-list=<-loopback>', '--webrtc-ip-handling-policy=disable_non_proxied_udp');
       }
+      // Containers and Linux hosts that restrict unprivileged user namespaces have no usable Chrome sandbox.
+      if (noSandbox) args.push('--no-sandbox');
       signal.throwIfAborted();
       const id = supervisor.open({ idleMs: null });
       const stop = () => { void supervisor.close(id).catch(console.error); };
@@ -50,7 +54,7 @@ export function createSupervisorPool({ supervisor, chrome, sampleSeconds, log })
       }
 
       async function launch() {
-        const started = await chrome.start({ headless, pooled: true, extraArgs: args, idleMs: null, env }, signal);
+        const started = await chrome.start({ headless, pooled: true, extraArgs: args, idleMs: null, env, ...(chromeBin ? { chromeBin } : {}) }, signal);
         let browser;
         try {
           browser = await connectOwnBrowser(started.endpoint, { targetFilter: () => false, protocolTimeout: 5000 });

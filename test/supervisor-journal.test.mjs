@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openLaunchJournal, matchJournaledLaunch } from '../scripts/supervisor-journal.mjs';
-import { processSnapshot, inspectProcess, hasLaunchArguments, launchMarker, signalJournaledProcess, usesLaunchProfile } from '../scripts/supervisor-process.mjs';
+import { processSnapshot, inspectProcess, hasLaunchArguments, isFlattenedCommand, launchMarker, signalJournaledProcess, usesLaunchProfile } from '../scripts/supervisor-process.mjs';
 
 const journalUrl = new URL('../scripts/supervisor-journal.mjs', import.meta.url).href;
 const processUrl = new URL('../scripts/supervisor-process.mjs', import.meta.url).href;
@@ -154,4 +154,25 @@ test('PID reuse, opaque processes, unrelated arguments and ambiguous intents fai
   assert.equal(match([{ ...expected, argv: wrongMarker }], { ...record, pid: null }), 'unverified');
   assert.equal(match([{ ...expected, argv: null, command: `${expected.argv.join(' ')} --disable-sync` }]), 'running');
   assert.equal(match([expected, { ...expected, pid: 456 }], { ...record, pid: null }), 'unverified');
+});
+
+test('a flattened Chromium cmdline is accepted only behind its kernel executable', () => {
+  const marker = launchMarker('launch-1');
+  const flat = (exe) => [`${exe} --no-sandbox --remote-debugging-port=9222 --user-data-dir=/p/one ${marker} --headless=new`];
+  for (const exe of ['/snap/chromium/3301/usr/lib/chromium-browser/chrome', '/opt/browsers/chromium-1248/chrome-linux64/chrome',
+    '/usr/lib/chromium/chromium']) {
+    assert.equal(isFlattenedCommand(flat(exe), exe), true, exe);
+  }
+  const exe = '/opt/browsers/chromium-1248/chrome-linux64/chrome';
+  assert.equal(isFlattenedCommand(flat(exe), '/usr/bin/python3'), false, 'another executable cannot claim the string');
+  assert.equal(isFlattenedCommand(flat(exe), `${exe} (deleted)`), false, 'a replaced binary is not corroboration');
+  assert.equal(isFlattenedCommand(flat(exe), undefined), false, 'an unreadable executable is not corroboration');
+  assert.equal(isFlattenedCommand(flat(exe), 'chrome'), false, 'only an absolute kernel path counts');
+  assert.equal(isFlattenedCommand([exe, '--remote-debugging-port=9222'], exe), false, 'a split argv is not flattened');
+  assert.equal(isFlattenedCommand([`${exe}-evil --remote-debugging-port=9222`], exe), false, 'the prefix must end at the executable');
+
+  const record = { id: 'launch-1', marker, port: 9222, userDataDir: '/p/one' };
+  const flattened = { argv: null, command: flat(exe)[0] };
+  assert.equal(hasLaunchArguments(record, flattened), true);
+  assert.equal(hasLaunchArguments({ ...record, port: 9333 }, flattened), false);
 });

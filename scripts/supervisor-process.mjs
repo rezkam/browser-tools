@@ -29,14 +29,11 @@ function linuxIdentity(pid) {
     const text = readFileSync(`/proc/${pid}/cmdline`, 'utf8');
     const argv = text ? text.replace(/\0$/, '').split('\0') : [];
     let flattened = false;
-    // Snap Chromium rewrites its cmdline as a single string. Recognize that
-    // representation only when the kernel executable corroborates its prefix.
     if (argv.length === 1 && argv[0].includes(' --')) {
       let executable;
       try { executable = readlinkSync(`/proc/${pid}/exe`); }
       catch (error) { if (!['ENOENT', 'ESRCH', 'EACCES', 'EPERM'].includes(error.code)) throw error; }
-      flattened = /^\/snap\/chromium\/\d+\/usr\/lib\/chromium-browser\/chrome$/.test(executable ?? '')
-        && argv[0].startsWith(`${executable} --`);
+      flattened = isFlattenedCommand(argv, executable);
     }
     const [afterState, ...after] = fields(stat());
     if (state === 'Z' || afterState === 'Z' || initial[18] !== after[18]) return null;
@@ -47,6 +44,14 @@ function linuxIdentity(pid) {
     if (error.code === 'EACCES' || error.code === 'EPERM') return { pid, startIdentity: null, argv: null, command: '' };
     throw error;
   }
+}
+
+// Chromium on Linux, whether Snap, Playwright or a distro build, can rewrite its
+// cmdline as one space-joined string. Accept that representation only when the
+// kernel's executable path is exactly its prefix.
+export function isFlattenedCommand(argv, executable) {
+  return argv.length === 1 && typeof executable === 'string' && executable.startsWith('/')
+    && !executable.endsWith(' (deleted)') && argv[0].startsWith(`${executable} --`);
 }
 
 export function inspectProcess(pid) {
