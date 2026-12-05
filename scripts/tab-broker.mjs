@@ -46,14 +46,14 @@ function defaultLog(line) {
   process.stderr.write(`${JSON.stringify(line)}\n`);
 }
 
-export async function serveTabs({ headless = false, maxTabs, tabSeconds, proxyServer, port, noSandbox = false, ...unsupported } = {}) {
+export async function serveTabs({ headless = false, maxTabs, tabSeconds, proxyServer, port, noSandbox = false, onLog = defaultLog, ...unsupported } = {}) {
   if (Object.keys(unsupported).length) throw new Error('Unsupported supervised broker option; configure Chrome on the daemon instead');
   const path = supervisorSocketPath();
   await ensureSupervisor(path);
   const { socket, result } = await openSupervisorRequest(path, 'pool.serve', {
     // The daemon may have been started by another client, so the Chrome this caller resolved travels with it.
     headless, maxTabs, tabSeconds, proxyServer, port, noSandbox, chromeBin: browserToolsChromeBin(), env: chromeSessionEnv(),
-  });
+  }, { onFrame: (frame) => { if (frame.log && typeof onLog === 'function') onLog(frame.log); } });
   const closed = new Promise((resolve) => socket.once('close', resolve));
   if (socket.destroyed) return { url: result.url, closed: Promise.resolve(), close: async () => {} };
   let stopping;

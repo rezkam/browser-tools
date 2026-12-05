@@ -243,3 +243,30 @@ test('the pool refuses a relative Chrome path and a non-boolean sandbox option',
   await assert.rejects(pool.serve({ chromeBin: 'chrome' }, signal), /absolute Chrome path/);
   await assert.rejects(pool.serve({ noSandbox: 'yes' }, signal), /no-sandbox/);
 });
+
+test('a served pool reports its tab leases to the client holding it', { skip }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'bt-pool-log-'));
+  const previous = process.env.BROWSER_TOOLS_CACHE_DIR;
+  process.env.BROWSER_TOOLS_CACHE_DIR = root;
+  const socket = supervisorSocketPath();
+  t.after(async () => {
+    try { await supervisorRequest(socket, 'daemon.stop', {}, { timeoutMs: 65_000 }).catch((error) => { if (error.code !== 'ENOENT') throw error; }); }
+    finally {
+      if (previous === undefined) delete process.env.BROWSER_TOOLS_CACHE_DIR;
+      else process.env.BROWSER_TOOLS_CACHE_DIR = previous;
+      rmSync(root, { force: true, recursive: true });
+    }
+  });
+  const lines = [];
+  const leased = Promise.withResolvers();
+  const served = await serveTabs({ headless: true, onLog: (line) => {
+    lines.push(line);
+    if (line.event === 'tab_lease') leased.resolve(line);
+  } });
+  try {
+    const lease = await leaseTab(served.url, { client: 'log-check' });
+    lease.release();
+    const line = await Promise.race([leased.promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`no tab_lease line in ${JSON.stringify(lines)}`)), 15_000))]);
+    assert.match(JSON.stringify(line), /log-check/);
+  } finally { await served.close(); await served.closed; }
+});

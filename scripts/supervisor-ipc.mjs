@@ -130,7 +130,40 @@ export async function supervisorRequest(path, cmd, args = {}, options) {
   return result;
 }
 
-export async function openSupervisorRequest(path, cmd, args = {}, { timeoutMs = 10_000 } = {}) {
+// Resolves with the first frame; every later frame on the held connection goes to onFrame.
+function readHeldFrames(socket, onFrame) {
+  return new Promise((resolve, reject) => {
+    let chunks = [];
+    let size = 0;
+    let first = true;
+    const closed = () => { if (first) { first = false; reject(new Error('Supervisor connection closed before a response frame')); } };
+    const timeout = () => { if (first) { first = false; socket.off('data', data); reject(new Error('Supervisor frame timed out')); } };
+    function data(chunk) {
+      let start = 0;
+      while (start < chunk.length) {
+        const end = chunk.indexOf(10, start);
+        const part = chunk.subarray(start, end === -1 ? chunk.length : end);
+        size += part.length;
+        if (size >= maxFrameBytes) { socket.destroy(); if (first) { first = false; reject(new Error('Supervisor frame too large')); } return; }
+        chunks.push(part);
+        if (end === -1) return;
+        let frame;
+        try { frame = JSON.parse(Buffer.concat(chunks, size).toString('utf8')); }
+        catch (error) { socket.destroy(); if (first) { first = false; reject(error); } return; }
+        chunks = [];
+        size = 0;
+        start = end + 1;
+        if (first) { first = false; resolve(frame); }
+        else onFrame(frame);
+      }
+    }
+    socket.on('data', data);
+    socket.once('close', closed);
+    socket.once('timeout', timeout);
+  });
+}
+
+export async function openSupervisorRequest(path, cmd, args = {}, { timeoutMs = 10_000, onFrame } = {}) {
   const id = randomUUID();
   const frame = encodeFrame({ version: protocolVersion, id, cmd, args });
   const socket = createConnection(path);
@@ -138,7 +171,9 @@ export async function openSupervisorRequest(path, cmd, args = {}, { timeoutMs = 
   let socketError;
   socket.on('error', (error) => { socketError = error; });
   try {
-    const pending = readFrame(socket);
+    const pending = onFrame
+      ? readHeldFrames(socket, (later) => { if (later?.id === id && later.more === true) onFrame(later); })
+      : readFrame(socket);
     socket.write(frame);
     const response = await pending;
     if (response?.id !== id || typeof response.ok !== 'boolean') throw new Error('Invalid supervisor response');

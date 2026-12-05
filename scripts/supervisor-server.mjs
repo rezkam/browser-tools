@@ -4,6 +4,9 @@ import { createServer } from 'node:net';
 import { performance } from 'node:perf_hooks';
 import { encodeFrame, protocolVersion, readFrame } from './supervisor-ipc.mjs';
 
+// A client that stops reading loses log lines rather than growing the daemon's memory.
+const maxLogBacklog = 1024 * 1024;
+
 export async function listenSupervisor({ path, supervisor, dispatch, emptyMs = 5 * 60_000, now = () => performance.now(),
   shutdown = () => supervisor.shutdown(), extraStatus = () => ({}), sessionInventory = (items) => items,
   selectBrowser = (id) => id, onError = console.error }) {
@@ -80,9 +83,21 @@ export async function listenSupervisor({ path, supervisor, dispatch, emptyMs = 5
           return;
         case 'pool.serve': {
           if (!dispatch) throw new Error('Pool service unavailable');
-          result = await dispatch(request.cmd, request.args, controller.signal);
+          // The daemon has no terminal, so the pool's log lines go to the client holding the pool.
+          const early = [];
+          let streaming = false;
+          const log = (line) => {
+            if (socket.destroyed || socket.writableLength > maxLogBacklog) return;
+            let frame;
+            try { frame = encodeFrame({ id, ok: true, more: true, log: line }); } catch { return; }
+            if (streaming) socket.write(frame);
+            else early.push(frame);
+          };
+          result = await dispatch(request.cmd, { ...request.args, log }, controller.signal);
           socket.on('data', () => socket.destroy());
           socket.write(encodeFrame({ id, ok: true, result }));
+          for (const frame of early.splice(0)) socket.write(frame);
+          streaming = true;
           held = true;
           return;
         }

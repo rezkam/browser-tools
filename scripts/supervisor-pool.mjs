@@ -12,7 +12,7 @@ export function createSupervisorPool({ supervisor, chrome, sampleSeconds, log })
       if (current?.id === id) await supervisor.close(id);
       return { stopped: true };
     },
-    async serve({ headless = false, maxTabs = DEFAULT_MAX_TABS, tabSeconds = DEFAULT_TAB_SECONDS, proxyServer, port = 0, noSandbox = false, chromeBin, env }, signal) {
+    async serve({ headless = false, maxTabs = DEFAULT_MAX_TABS, tabSeconds = DEFAULT_TAB_SECONDS, proxyServer, port = 0, noSandbox = false, chromeBin, env, log: clientLog }, signal) {
       if (!Number.isInteger(maxTabs) || maxTabs < 1 || maxTabs > DEFAULT_MAX_TABS) throw new RangeError(`maxTabs must be between 1 and ${DEFAULT_MAX_TABS}`);
       if (!Number.isInteger(tabSeconds) || tabSeconds < 1 || tabSeconds > 86400) throw new RangeError('Invalid tab duration');
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw new RangeError('Invalid broker port');
@@ -37,7 +37,8 @@ export function createSupervisorPool({ supervisor, chrome, sampleSeconds, log })
       signal.addEventListener('abort', stop, { once: true });
       try {
         const { value: broker } = await supervisor.allocate(id, 'pool', async () => {
-          const broker = await serveTabTransport({ maxTabs, tabSeconds, proxyServer, port, sampleSeconds, log,
+          const sink = typeof clientLog === 'function' ? (line) => { log?.(line); clientLog(line); } : log;
+          const broker = await serveTabTransport({ maxTabs, tabSeconds, proxyServer, port, sampleSeconds, log: sink,
             idleMs: 15 * 60_000, basePath: `/${randomUUID()}`, launchManagedChrome: launch });
           current = { id, broker };
           return { value: broker, close: async () => {
