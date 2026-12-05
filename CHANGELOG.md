@@ -1,5 +1,11 @@
 # @rezkam/browser-tools
 
+## 3.0.3
+
+### Patch Changes
+
+- A missing ffmpeg or rsync now names the tool and how to install it on the platform, instead of suggesting Homebrew on Linux or throwing a raw `spawnSync rsync ENOENT`. CI now runs the real-Chrome contract on Google Chrome, Playwright Chromium, Chrome for Testing beta, Snap Chromium and a production-like container.
+
 ## 3.0.2
 
 ### Patch Changes
