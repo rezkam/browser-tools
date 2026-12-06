@@ -1,5 +1,11 @@
 # @rezkam/browser-tools
 
+## 3.1.0
+
+### Minor Changes
+
+- `serve` clients with identical launch settings share one Chrome instead of the second one failing with `pool capacity reached`; any other setting gets a Chrome of its own, so proxy and sandbox are never inherited. Free tabs go to the client holding the fewest. The browser cap now holds per user across every app and state root, idle shared browsers give up their slot to a waiting launch, and a renderer crash is reported to clients with its page URL. `daemon status` reports the package version and each pool.
+
 ## 3.0.3
 
 ### Patch Changes
