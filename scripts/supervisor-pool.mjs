@@ -189,18 +189,22 @@ export function createSupervisorPool({ supervisor, chrome, sampleSeconds, log })
   };
 }
 
-// Counts the browser's page targets without attaching to them, and reports a page whose renderer died.
+// Counts the browser's page targets without attaching to them, and reports a target whose renderer
+// died. Chrome may report the crash for the page and for the tab that holds it, so each line names
+// the target type; both carry the URL.
 function observePages(session, report) {
+  const targets = new Map();
   const pages = new Map();
-  session.on('Target.targetCreated', ({ targetInfo }) => {
-    if (targetInfo.type === 'page') pages.set(targetInfo.targetId, targetInfo.url);
-  });
-  session.on('Target.targetInfoChanged', ({ targetInfo }) => {
-    if (pages.has(targetInfo.targetId)) pages.set(targetInfo.targetId, targetInfo.url);
-  });
-  session.on('Target.targetDestroyed', ({ targetId }) => { pages.delete(targetId); });
+  const remember = ({ targetId, type, url }) => {
+    targets.set(targetId, { type, url });
+    if (type === 'page') pages.set(targetId, url);
+  };
+  session.on('Target.targetCreated', ({ targetInfo }) => remember(targetInfo));
+  session.on('Target.targetInfoChanged', ({ targetInfo }) => remember(targetInfo));
+  session.on('Target.targetDestroyed', ({ targetId }) => { targets.delete(targetId); pages.delete(targetId); });
   session.on('Target.targetCrashed', ({ targetId, status, errorCode }) => {
-    report({ event: 'renderer_crashed', url: pages.get(targetId) ?? null, status, error_code: errorCode, pages: pages.size });
+    const target = targets.get(targetId);
+    report({ event: 'renderer_crashed', type: target?.type ?? null, url: target?.url ?? null, status, error_code: errorCode, pages: pages.size });
   });
   return pages;
 }

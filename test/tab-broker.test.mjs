@@ -416,10 +416,11 @@ test('a killed renderer is reported to every client with the page it was showing
     assert.ok(renderers.length >= 1, 'the page has a renderer process');
     for (const pid of renderers) process.kill(pid, 'SIGKILL');
     const deadline = Date.now() + 10_000;
-    while (!lines.some(({ event }) => event === 'renderer_crashed') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
-    const crash = lines.find(({ event }) => event === 'renderer_crashed');
-    assert.ok(crash, 'renderer_crashed was reported');
-    assert.match(crash.url, /^data:text\/html/);
+    const reported = () => lines.find(({ event, url }) => event === 'renderer_crashed' && url?.startsWith('data:text/html'));
+    while (!reported() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    const crash = reported();
+    assert.ok(crash, `renderer_crashed was reported with the page: ${JSON.stringify(lines.filter(({ event }) => event === 'renderer_crashed'))}`);
+    assert.ok(['page', 'tab'].includes(crash.type));
     assert.equal(typeof crash.status, 'string');
   } finally { lease.release(); }
 });
