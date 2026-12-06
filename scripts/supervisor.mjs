@@ -9,7 +9,7 @@ const closeOrder = ['recorder', 'tab', 'pool', 'endpoint', 'browser'];
 export function createSupervisor({ maxBrowsers = 4, maxTabs = 4, maxRecorders = 12, maxEndpoints = maxBrowsers,
   now = () => performance.now(), tickMs = SUPERVISOR_TICK_MS, anchorPollMs = tickMs, autoSweep = true,
   onSweepError = console.error } = {}) {
-  const limits = { browser: maxBrowsers, tab: maxTabs, recorder: maxRecorders, pool: 1, endpoint: maxEndpoints };
+  const limits = { browser: maxBrowsers, tab: maxTabs, recorder: maxRecorders, pool: maxBrowsers, endpoint: maxEndpoints };
   for (const limit of Object.values(limits)) {
     if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('Resource caps must be positive integers');
   }

@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { lstatSync, unlinkSync } from 'node:fs';
+import { lstatSync, readFileSync, unlinkSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
+import { isAbsolute } from 'node:path';
 import { createSupervisor } from './supervisor.mjs';
 import { supervisorLockPath, supervisorRequest, supervisorSocketPath, supervisorStateRoot } from './supervisor-ipc.mjs';
 import { listenSupervisor } from './supervisor-server.mjs';
@@ -12,6 +13,11 @@ import { ensureSupervisor, recoverSupervisorRequest } from './supervisor-startup
 import { nearestAnchor } from './supervisor-anchor.mjs';
 import { createSupervisorEndpoints } from './supervisor-endpoint.mjs';
 import { assertRebrowserConfig } from './rebrowser-config.mjs';
+
+// Which release a daemon runs: the first client on a host starts it, so clients may differ.
+function packageVersion() {
+  return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf-8')).version;
+}
 
 export async function runDaemonCommand([command, ...args]) {
   const readyOnly = command === 'start' && args.length === 1 && args[0] === '--ready-only';
@@ -77,12 +83,17 @@ export async function runDaemonCommand([command, ...args]) {
       anchorPollMs: process.platform === 'linux' ? 100 : undefined });
     const { createChromeManager } = await import('./supervisor-chrome.mjs');
     const root = supervisorStateRoot();
-    const chrome = await createChromeManager({ root, supervisor });
+    let pool;
+    // Browser slots are per user on purpose. A test suite names its own directory so it neither takes
+    // nor waits for the slots of apps running on the same machine.
+    const slotDirectory = process.env.BROWSER_TOOLS_SLOT_DIR || undefined;
+    if (slotDirectory !== undefined && !isAbsolute(slotDirectory)) throw new Error('BROWSER_TOOLS_SLOT_DIR must be an absolute path');
+    const chrome = await createChromeManager({ root, supervisor, slotDirectory,
+      onBrowserSlotsFull: async () => (await pool?.stopIdleBrowsers()) ?? false });
     const endpoints = createSupervisorEndpoints({ supervisor, endpoint: chrome.endpoint });
     try {
       let loadingRecorders;
       let recorders;
-      let pool;
       let stoppingAll;
       let admissionEpoch = 0;
       const inventory = (items) => chrome.inventory(items, recorders?.inventory());
@@ -93,7 +104,8 @@ export async function runDaemonCommand([command, ...args]) {
           await chrome.waitForLaunches();
         },
         sessionInventory: inventory, selectBrowser: chrome.select,
-        extraStatus: () => ({ patchConfig, limits: supervisor.limits, pool: pool?.status() ?? null }),
+        extraStatus: () => ({ patchConfig, package: packageVersion(), limits: supervisor.limits,
+          pool: pool?.status() ?? null, pools: pool?.inventory() ?? [] }),
         dispatch: async (command, args, signal) => {
         switch (command) {
           case 'browser.start': {

@@ -1,5 +1,6 @@
 /**
- * One Chrome shared by every client on the machine, handing out at most `maxTabs` tabs at a time.
+ * One Chrome shared by clients that would launch it identically, handing out at most `maxTabs` tabs at
+ * a time.
  *
  * A client leases a tab with an HTTP request that the broker answers with one JSON line once a tab is
  * free and then holds open. The tab lives in a browser context of its own, so tabs share no cookies or
@@ -67,7 +68,12 @@ export async function serveTabs({ headless = false, maxTabs, tabSeconds, proxySe
   } };
 }
 
-export async function serveTabTransport({
+/**
+ * One Chrome behind one loopback HTTP server, shared by members: clients whose Chrome would be
+ * launched identically. Each member leases at its own path and receives its own log lines; the proxy,
+ * tab cap and tab time limit belong to the browser, so every member gets the same ones.
+ */
+export async function createSharedTabTransport({
   proxyServer = null,
   maxTabs = DEFAULT_MAX_TABS,
   tabSeconds = DEFAULT_TAB_SECONDS,
@@ -77,21 +83,27 @@ export async function serveTabTransport({
   log = defaultLog,
   launchManagedChrome,
   idleMs,
-  basePath = '',
 }) {
   if (typeof launchManagedChrome !== 'function') throw new TypeError('A supervisor-managed Chrome launcher is required');
   if (!Number.isInteger(maxTabs) || maxTabs < 1) throw new Error('maxTabs must be a positive integer');
   if (!(tabSeconds > 0)) throw new Error('tabSeconds must be positive');
 
+  const members = new Map();
   const pool = createTabPool({ launchChrome: launchManagedChrome, maxTabs, tabSeconds, proxyServer, log, idleMs });
+  const broadcast = (line) => {
+    if (!members.size) log(line);
+    for (const member of members.values()) member.log(line);
+  };
 
   const server = createServer((request, response) => {
     const url = new URL(request.url, 'http://broker');
-    if (request.method !== 'GET' || url.pathname !== `${basePath}/lease`) {
+    const match = /^(.*)\/lease$/.exec(url.pathname);
+    const member = request.method === 'GET' && match ? members.get(match[1]) : undefined;
+    if (!member) {
       response.writeHead(404).end();
       return;
     }
-    pool.add(response, url.searchParams.get('client') || 'unnamed');
+    pool.add(response, url.searchParams.get('client') || 'unnamed', member);
   });
   server.requestTimeout = 0;
   await new Promise((resolve, reject) => {
@@ -104,18 +116,35 @@ export async function serveTabTransport({
       ? setInterval(() => {
           if (!pool.running) return;
           const sample = chromeMemory(pool.running.child.pid);
-          if (sample) log({ event: 'browser_memory', ...sample, ...pool.counts });
+          if (sample) broadcast({ event: 'browser_memory', ...sample, ...pool.counts, members: members.size });
         }, sampleSeconds * 1000)
       : null;
   sampler?.unref();
 
-  const address = server.address();
+  const origin = `http://${host}:${server.address().port}`;
   return {
-    url: `http://${host}:${address.port}${basePath}`,
-    get counts() { return pool.counts; },
+    port: server.address().port,
+    get counts() { return { ...pool.counts, members: members.size }; },
+    get members() { return members.size; },
     get cdpPort() {
       return pool.running?.cdpPort ?? null;
     },
+    get running() { return pool.running; },
+    broadcast,
+    join({ basePath = '', log: memberLog = log } = {}) {
+      if (members.has(basePath)) throw new Error('A member already serves this path');
+      const member = { log: memberLog, closed: false };
+      members.set(basePath, member);
+      return {
+        url: `${origin}${basePath}`,
+        leave() {
+          if (members.get(basePath) !== member) return;
+          members.delete(basePath);
+          pool.leave(member);
+        },
+      };
+    },
+    stopIfIdle: () => pool.stopIfIdle(),
     async close() {
       if (sampler) clearInterval(sampler);
       const closing = pool.close();
@@ -123,6 +152,18 @@ export async function serveTabTransport({
       server.closeAllConnections();
       await Promise.all([transportClosed, closing]);
     },
+  };
+}
+
+/** A transport with a single member, for a broker that serves only its own client. */
+export async function serveTabTransport({ basePath = '', log = defaultLog, ...options }) {
+  const transport = await createSharedTabTransport({ ...options, log });
+  const member = transport.join({ basePath, log });
+  return {
+    url: member.url,
+    get counts() { const { tabs, waiting } = transport.counts; return { tabs, waiting }; },
+    get cdpPort() { return transport.cdpPort; },
+    close: () => transport.close(),
   };
 }
 

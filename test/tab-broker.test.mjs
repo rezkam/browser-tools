@@ -13,23 +13,31 @@ import { browserToolsChromeBin, connectLeasedTab, listeningPidsForPort } from '.
 import { inspectProcess } from '../scripts/supervisor-process.mjs';
 import { leaseTab, serveTabs, serveTabTransport } from '../scripts/tab-broker.mjs';
 import { createChromeManager } from '../scripts/supervisor-chrome.mjs';
-import { createSupervisorPool } from '../scripts/supervisor-pool.mjs';
+import { createSupervisorPool, poolKey } from '../scripts/supervisor-pool.mjs';
 import { createSupervisor } from '../scripts/supervisor.mjs';
 import { chromeSessionEnv, supervisorRequest, supervisorSocketPath } from '../scripts/supervisor-ipc.mjs';
 
 const chromeBin = process.env.BROWSER_TOOLS_CHROME_BIN || browserToolsChromeBin();
 const skip = existsSync(chromeBin) ? false : `no Chrome at ${chromeBin}; set BROWSER_TOOLS_CHROME_BIN`;
-async function broker(t, { sampleSeconds, ...options } = {}) {
+// A daemon's pool on a private state root. Browser slots are per user, so each test gets its own
+// slot directory and cannot be held up by browsers other tests or apps are running.
+async function supervisedPool(t, { sampleSeconds, log } = {}) {
   const root = realpathSync(mkdtempSync(join(process.platform === 'linux' ? homedir() : tmpdir(), 'bt-pool-test-')));
   const supervisor = createSupervisor();
-  const chrome = await createChromeManager({ root, supervisor });
+  const launches = [];
+  const manager = await createChromeManager({ root, supervisor, slotDirectory: root });
+  const chrome = { ...manager, start: (args, signal) => { launches.push(args); return manager.start(args, signal); } };
   t.after(async () => {
     await supervisor.shutdown();
-    await chrome.close();
+    await manager.close();
     rmSync(root, { force: true, recursive: true });
   });
+  return { pool: createSupervisorPool({ supervisor, chrome, sampleSeconds, log }), launches };
+}
+
+async function broker(t, { sampleSeconds, ...options } = {}) {
   const lines = [];
-  const pool = createSupervisorPool({ supervisor, chrome, sampleSeconds, log: (line) => lines.push(line) });
+  const { pool } = await supervisedPool(t, { sampleSeconds, log: (line) => lines.push(line) });
   const { id, url } = await pool.serve({ headless: true, env: chromeSessionEnv(), ...options }, new AbortController().signal);
   return { url, lines, get cdpPort() { return pool.cdpPort; }, close: () => pool.stop(id) };
 }
@@ -52,7 +60,21 @@ test('public broker SDK registers with the shared daemon without launching until
     const status = await supervisorRequest(socket, 'daemon.status');
     assert.deepEqual(status.pool, { tabs: 0, waiting: 0, running: false });
     assert.deepEqual(status.sessions.flatMap(({ resources }) => resources.map(({ kind }) => kind)), ['pool']);
-    await assert.rejects(serveTabs({ headless: true }), /pool capacity reached/);
+    // A second client with the same settings joins the pool instead of failing.
+    const second = await serveTabs({ headless: true });
+    try {
+      assert.deepEqual((await supervisorRequest(socket, 'daemon.status')).sessions.flatMap(({ resources }) => resources.map(({ kind }) => kind)), ['pool']);
+      const lease = await leaseTab(second.url, { client: 'second' });
+      lease.release();
+    } finally { await second.close(); await second.closed; }
+    // Disposing the released tab's context finishes after the release.
+    let pool;
+    for (let attempt = 0; attempt < 100; attempt++) {
+      pool = (await supervisorRequest(socket, 'daemon.status')).pool;
+      if (pool.tabs === 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.deepEqual(pool, { tabs: 0, waiting: 0, running: true });
   } finally { await served.close(); await served.closed; }
   assert.equal((await supervisorRequest(socket, 'daemon.status')).pool, null);
 });
@@ -269,4 +291,111 @@ test('a served pool reports its tab leases to the client holding it', { skip }, 
     const line = await Promise.race([leased.promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`no tab_lease line in ${JSON.stringify(lines)}`)), 15_000))]);
     assert.match(JSON.stringify(line), /log-check/);
   } finally { await served.close(); await served.closed; }
+});
+
+test('a pool key separates every launch setting but ignores variables Chrome does not use', () => {
+  const base = { chromeBin: '/opt/chrome', headless: true, noSandbox: false, proxyServer: null, maxTabs: 4, tabSeconds: 120, port: 0,
+    env: { HOME: '/fixture/home', PATH: '/usr/bin', TZ: 'UTC', LANG: 'C.UTF-8' } };
+  const key = poolKey(base);
+  assert.equal(poolKey({ ...base, env: { ...base.env, PATH: '/other/bin', SHELL: '/bin/zsh', TMPDIR: '/var/tmp' } }), key);
+  assert.equal(poolKey({ ...base, env: { ...base.env, DISPLAY: ':1' } }), key, 'a headless Chrome draws nothing');
+  for (const changed of [
+    { noSandbox: true }, { headless: false }, { proxyServer: 'http://127.0.0.1:3128' }, { chromeBin: '/opt/other' },
+    { maxTabs: 2 }, { tabSeconds: 60 }, { port: 9500 },
+    { env: { ...base.env, HTTPS_PROXY: 'http://127.0.0.1:3128' } }, { env: { ...base.env, TZ: 'Europe/Berlin' } },
+    { env: { ...base.env, LC_ALL: 'de_DE.UTF-8' } },
+  ]) assert.notEqual(poolKey({ ...base, ...changed }), key, JSON.stringify(changed));
+  const headed = { ...base, headless: false };
+  assert.notEqual(poolKey({ ...headed, env: { ...base.env, DISPLAY: ':1' } }), poolKey({ ...headed, env: { ...base.env, DISPLAY: ':2' } }));
+});
+
+test('ten requests from three clients with the same settings share one Chrome within its tab cap', { skip }, async (t) => {
+  const { pool, launches } = await supervisedPool(t);
+  const options = { headless: true, env: chromeSessionEnv(), chromeBin, maxTabs: 4 };
+  const clients = [];
+  for (let index = 0; index < 3; index++) clients.push(await pool.serve(options, new AbortController().signal));
+  assert.deepEqual(clients.map(({ members }) => members), [1, 2, 3]);
+  assert.equal(new Set(clients.map(({ url }) => url)).size, 3);
+  let peak = 0;
+  const sampler = setInterval(() => { peak = Math.max(peak, pool.status()?.tabs ?? 0); }, 5);
+  t.after(() => clearInterval(sampler));
+  const cdpUrls = await Promise.all(Array.from({ length: 10 }, async (_, index) => {
+    const lease = await leaseTab(clients[index % 3].url, { client: `request-${index}` });
+    peak = Math.max(peak, pool.status().tabs);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    lease.release();
+    return lease.cdpUrl;
+  }));
+  assert.equal(new Set(cdpUrls).size, 1, 'every tab came from one Chrome');
+  assert.equal(launches.length, 1);
+  assert.ok(peak <= 4 && peak >= 2, `peak tabs ${peak}`);
+  assert.deepEqual(pool.inventory().map(({ members, headless, proxied }) => ({ members, headless, proxied })),
+    [{ members: 3, headless: true, proxied: false }]);
+  for (const { id } of clients) await pool.stop(id);
+  assert.equal(pool.status(), null);
+});
+
+test('clients with a different proxy or sandbox setting get a Chrome of their own', { skip }, async (t) => {
+  const { pool, launches } = await supervisedPool(t);
+  const signal = new AbortController().signal;
+  const plain = await pool.serve({ headless: true, env: chromeSessionEnv(), chromeBin }, signal);
+  const proxied = await pool.serve({ headless: true, env: chromeSessionEnv(), chromeBin, proxyServer: 'http://127.0.0.1:9' }, signal);
+  const sandboxOff = await pool.serve({ headless: true, env: chromeSessionEnv(), chromeBin, noSandbox: true }, signal);
+  assert.deepEqual([plain, proxied, sandboxOff].map(({ members }) => members), [1, 1, 1]);
+  const leases = await Promise.all([plain, proxied, sandboxOff].map(({ url }) => leaseTab(url)));
+  try {
+    assert.equal(new Set(leases.map(({ cdpUrl }) => cdpUrl)).size, 3);
+    assert.equal(launches.length, 3);
+    const args = launches.map(({ extraArgs }) => extraArgs);
+    assert.equal(args.filter((list) => list.some((arg) => arg.startsWith('--proxy-server='))).length, 1);
+    assert.ok(args[1].includes('--proxy-server=http://127.0.0.1:9'));
+    assert.equal(args.filter((list) => list.includes('--no-sandbox')).length, 1);
+    assert.ok(args[2].includes('--no-sandbox'));
+    assert.deepEqual(pool.inventory().map(({ proxied: viaProxy }) => viaProxy).sort(), [false, false, true]);
+  } finally { for (const lease of leases) lease.release(); }
+});
+
+test('a client that leaves ends only its own tabs, and the last one stops the shared Chrome', { skip }, async (t) => {
+  const { pool } = await supervisedPool(t);
+  const options = { headless: true, env: chromeSessionEnv(), chromeBin };
+  const leaving = await pool.serve(options, new AbortController().signal);
+  const stayingAbort = new AbortController();
+  const staying = await pool.serve(options, stayingAbort.signal);
+  const gone = await leaseTab(leaving.url);
+  const kept = await leaseTab(staying.url);
+  const pid = listeningPidsForPort(pool.cdpPort)[0];
+  await pool.stop(leaving.id);
+  assert.equal(await gone.ended, 'closed');
+  const { browser, page } = await connectLeasedTab({ cdpUrl: kept.cdpUrl, tabUrl: kept.tabUrl });
+  try { assert.equal(await page.evaluate(() => 1 + 1), 2); } finally { await browser.disconnect(); }
+  assert.equal(pool.inventory()[0].members, 1);
+  // The holding client's connection dropping is a leave, as for a client that exits.
+  stayingAbort.abort();
+  assert.equal(await kept.ended, 'closed');
+  const deadline = Date.now() + 10_000;
+  while (pool.status() !== null && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(pool.status(), null);
+  while (inspectProcess(pid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(inspectProcess(pid), null);
+});
+
+test('a renderer crash is reported to every client with the page it was showing', { skip }, async (t) => {
+  const lines = [];
+  const { pool } = await supervisedPool(t, { log: () => {} });
+  const served = await pool.serve({ headless: true, env: chromeSessionEnv(), chromeBin, log: (line) => lines.push(line) }, new AbortController().signal);
+  const lease = await leaseTab(served.url);
+  try {
+    assert.equal(pool.inventory()[0].pages, 1);
+    const { browser, page } = await connectLeasedTab({ cdpUrl: lease.cdpUrl, tabUrl: lease.tabUrl });
+    try {
+      await page.goto('data:text/html,<title>doomed</title>');
+      await page.goto('chrome://crash').catch(() => {});
+    } finally { await browser.disconnect(); }
+    const deadline = Date.now() + 10_000;
+    while (!lines.some(({ event }) => event === 'renderer_crashed') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+    const crash = lines.find(({ event }) => event === 'renderer_crashed');
+    assert.ok(crash, 'renderer_crashed was reported');
+    assert.match(crash.url, /^(data:text\/html|chrome:\/\/crash)/);
+    assert.equal(typeof crash.status, 'string');
+  } finally { lease.release(); }
 });

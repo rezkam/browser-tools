@@ -40,7 +40,7 @@ Supervised page and recording commands and `stop` resolve the sole session belon
 
 SDK clients can import `startSession`, `connectSession`, `stopSession` and `loadSessionExtension` from `@rezkam/browser-tools/session.mjs`. SDK start defaults to the calling process as anchor. A connected SDK browser holds the session active until disconnect, explicit stop or anchor exit.
 
-`browser-tools serve` now runs its shared tab pool in the supervisor. It prints a loopback broker URL and supports the existing `leaseTab` client. The pool starts Chrome on the first lease, counts it against the same browser cap as supervised sessions, and retires it after 15 minutes without leases. `--until-stdin-closes` shuts down the pool when the calling process closes its input. The supervisor permits one broker with up to four concurrent leases and does not accept arbitrary Chrome flags on this command; `--no-sandbox` is the one named exception, for containers and Linux hosts without a usable sandbox. The pool launches the Chrome binary the calling process resolves. The daemon sends the pool's `browser_memory` and `tab_lease` lines back to the client holding it: `serve` prints them on stderr, and `serveTabs({ onLog })` receives them in the SDK.
+`browser-tools serve` now runs its shared tab pool in the supervisor. It prints a loopback broker URL and supports the existing `leaseTab` client. The pool starts Chrome on the first lease, counts it against the same browser cap as supervised sessions, and retires it after 15 minutes without leases. `--until-stdin-closes` shuts down the pool when the calling process closes its input. Clients with identical launch settings share one pool and its Chrome, each at its own broker URL; any other setting starts a separate pool, up to the browser cap. A pool allows up to four concurrent leases across its clients. The supervisor does not accept arbitrary Chrome flags on this command; `--no-sandbox` is the one named exception, for containers and Linux hosts without a usable sandbox. The pool launches the Chrome binary the calling process resolves. The daemon sends the pool's `browser_memory`, `tab_lease` and `renderer_crashed` lines back to the clients holding it (each client receives its own `tab_lease` lines): `serve` prints them on stderr, and `serveTabs({ onLog })` receives them in the SDK.
 
 Default supervised screenshots are private files under `artifacts/` in the supervisor state root. They outlive the session and are pruned after seven days on browser start or `session gc`. Use `screenshot --output <path>` outside that managed directory for a file you want to keep. The command refuses to overwrite an existing screenshot.
 
@@ -80,7 +80,7 @@ The config can override:
 }
 ```
 
-Environment variables take precedence: `BROWSER_TOOLS_CONFIG_DIR`, `BROWSER_TOOLS_CACHE_DIR`, `BROWSER_TOOLS_ARTIFACT_DIR`, `BROWSER_TOOLS_CHROME_SOURCE_DIR`, `BROWSER_TOOLS_CHROME_BIN`, and `BROWSER_TOOLS_MAX_BROWSERS`.
+Environment variables take precedence: `BROWSER_TOOLS_CONFIG_DIR`, `BROWSER_TOOLS_CACHE_DIR`, `BROWSER_TOOLS_ARTIFACT_DIR`, `BROWSER_TOOLS_CHROME_SOURCE_DIR`, `BROWSER_TOOLS_CHROME_BIN`, and `BROWSER_TOOLS_MAX_BROWSERS`. `BROWSER_TOOLS_SLOT_DIR` moves the per-user browser slots to a private directory of their own; it exists for test suites, which would otherwise take or wait for the slots of apps on the same machine, and an app that sets it leaves the shared cap.
 
 ### Legacy profile config compatibility
 
@@ -110,7 +110,7 @@ A plain `browser-tools stop` retains reusable clones. `browser-tools stop --clea
 
 ## Concurrency limits and expiration
 
-The supervisor reserves browser slots before launch. The default cap is 5 across dedicated browsers and the pool; configure it with `BROWSER_TOOLS_MAX_BROWSERS` or `browser.maxBrowsers`. Inspect `browser-tools daemon status` for capacity and pool state.
+The supervisor reserves browser slots before launch. The default cap is 5 across dedicated browsers and pools, and it holds per user across all apps and state roots: every supervised Chrome takes one of the per-user slots for its lifetime, whichever daemon launched it. When all are taken, a launch first stops idle shared browsers, then waits up to 30 seconds. Configure the cap with `BROWSER_TOOLS_MAX_BROWSERS` or `browser.maxBrowsers`. Inspect `browser-tools daemon status` for capacity, the daemon's package version, and per-pool members, tabs, waiting leases and open pages.
 
 The supervisor checks whether each session's anchor is still alive. Unanchored sessions have a two-hour lifetime. The default idle timeout is 15 minutes for headless sessions and disabled for headed sessions. Use `start --idle <seconds>` to override it.
 

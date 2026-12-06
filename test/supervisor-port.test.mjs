@@ -35,7 +35,8 @@ server.listen(port, '127.0.0.1');
   const run = (lane, ...args) => exec(process.execPath, [bin, ...args], { timeout: 30000, env: {
     ...process.env, DISPLAY: process.env.DISPLAY || ':fixture', BROWSER_TOOLS_SESSION: '',
     BROWSER_TOOLS_CACHE_DIR: join(root, lane), BROWSER_TOOLS_CONFIG_DIR: join(root, 'config'),
-    BROWSER_TOOLS_CHROME_BIN: chrome, BROWSER_TOOLS_MAX_BROWSERS: '1',
+    // The browser cap holds across state roots, so both daemons need room for one browser each.
+    BROWSER_TOOLS_CHROME_BIN: chrome, BROWSER_TOOLS_MAX_BROWSERS: '2', BROWSER_TOOLS_SLOT_DIR: join(root, 'slots'),
   } });
   try {
     await Promise.all(roots.map(lane => run(lane, 'daemon', 'start')));

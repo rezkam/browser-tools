@@ -87,12 +87,46 @@ export function chromeScratchPath(id, uid = process.getuid()) {
   return join(chromeScratchRoot(uid), encoded);
 }
 
-export async function createChromeManager({ root, supervisor }) {
+export const BROWSER_SLOT_WAIT_MS = 30_000;
+
+// Every Chrome a supervisor launches holds one of these per-user locks while it lives, whichever app
+// or state root launched it, so the browser cap holds across all of them. A daemon that dies releases
+// its locks; the next one re-takes them for the browsers it recovers.
+async function tryBrowserSlot(directory, slots) {
+  for (let slot = 0; slot < slots; slot++) {
+    const release = await trySupervisorLock(join(directory, `browser-slot-${slot}.sqlite`));
+    if (release) return release;
+  }
+  return null;
+}
+
+export async function reserveBrowserSlot({ directory, slots, waitMs = BROWSER_SLOT_WAIT_MS, signal, onFull }) {
+  const deadline = performance.now() + waitMs;
+  let evicted = false;
+  for (;;) {
+    signal?.throwIfAborted();
+    const release = await tryBrowserSlot(directory, slots);
+    if (release) return release;
+    // Idle shared browsers give their slots up before anyone waits.
+    if (!evicted && onFull) {
+      evicted = true;
+      if (await onFull()) continue;
+    }
+    if (performance.now() >= deadline) {
+      throw new Error(`browser capacity reached: ${slots} supervised browsers are running for this user across all apps`);
+    }
+    await delay(250, undefined, { signal }).catch((error) => { signal?.throwIfAborted(); throw error; });
+  }
+}
+
+export async function createChromeManager({ root, supervisor, slotDirectory = dirname(supervisorSocketPath()), slotWaitMs = BROWSER_SLOT_WAIT_MS, onBrowserSlotsFull }) {
+  privateDirectory(slotDirectory);
   const journal = await openLaunchJournal(root);
   const profiles = join(root, 'supervisor', 'fresh');
   const clones = join(root, 'supervisor', 'clones');
   const tmp = chromeScratchRoot(process.getuid());
   const running = new Map();
+  const slots = new Map();
   const groupOf = (record) => record.sessionId ?? record.id;
   const members = (id) => [...running.values()].filter((record) => groupOf(record) === id);
 
@@ -111,6 +145,8 @@ export async function createChromeManager({ root, supervisor }) {
     return record;
   }
   let starting = Promise.resolve();
+  // Every start() until its caller sees the outcome, including launches still waiting for a slot.
+  const pendingStarts = new Set();
   let launchAdmission = new AbortController();
   const lifetime = new AbortController();
 
@@ -137,6 +173,8 @@ export async function createChromeManager({ root, supervisor }) {
     }
     journal.remove(record.id);
     running.delete(record.id);
+    slots.get(record.id)?.();
+    slots.delete(record.id);
   }
 
   function state(record) {
@@ -299,6 +337,9 @@ export async function createChromeManager({ root, supervisor }) {
       open(record, ageMs);
       record.ready = closeReason === null;
       running.set(record.id, record);
+      // A recovered browser exists whether or not a slot is free; it takes one if it can.
+      const slot = await tryBrowserSlot(slotDirectory, supervisor.limits.browser);
+      if (slot) slots.set(record.id, slot);
       await supervisor.allocate(record.id, 'browser', () => ({ value: record, close: () => stop(record) }), { recovering: true });
       if (closeReason) retire.push({ id: record.id, closeReason });
     }
@@ -345,13 +386,25 @@ export async function createChromeManager({ root, supervisor }) {
     const admission = launchAdmission.signal;
     if (admission.aborted) return Promise.reject(admission.reason);
     const launchSignal = AbortSignal.any([lifetime.signal, admission, ...(signal ? [signal] : [])]);
-    const next = starting.then(() => { launchSignal.throwIfAborted(); return launch(args, launchSignal); });
-    starting = next.catch(() => {});
+    // Wait for a slot before joining the launch chain, so a waiting launch never blocks stop --all.
+    const slot = { release: null, owned: false };
+    const reserved = reserveBrowserSlot({ directory: slotDirectory, slots: supervisor.limits.browser, waitMs: slotWaitMs,
+      signal: launchSignal, onFull: onBrowserSlotsFull }).then((release) => { slot.release = release; });
+    const next = reserved.then(() => {
+      const run = starting.then(() => { launchSignal.throwIfAborted(); return launch(args, launchSignal, slot); });
+      starting = run.catch(() => {});
+      return run;
+    }).catch((error) => {
+      if (!slot.owned) slot.release?.();
+      throw error;
+    });
+    pendingStarts.add(next);
+    next.then(() => pendingStarts.delete(next), () => pendingStarts.delete(next));
     return next;
   }
 
   async function launch({ headless = false, idleMs = headless ? 15 * 60_000 : null, anchorPid, anchorIdentity, env: envInput, extensionDebugging = false, profileName, taskName, includeGoogle = false, forceProfileSync = false, sessionId, joinAnchor = false,
-    chromeBin = browserToolsChromeBin(), pooled = false, extraArgs = [] }, clientSignal) {
+    chromeBin = browserToolsChromeBin(), pooled = false, extraArgs = [] }, clientSignal, slot) {
     if (typeof headless !== 'boolean' || typeof extensionDebugging !== 'boolean') throw new TypeError('Invalid Chrome launch options');
     const env = chromeSessionEnv(envInput);
     if (!headless && process.platform === 'linux' && !env.DISPLAY && !env.WAYLAND_DISPLAY) throw new Error('No Linux display; use --headless');
@@ -400,6 +453,11 @@ export async function createChromeManager({ root, supervisor }) {
         await supervisor.allocate(id, 'browser', () => {
           journal.intent(record);
           running.set(id, record);
+          // From here the record's removal releases the slot.
+          if (slot?.release) {
+            slots.set(id, slot.release);
+            slot.owned = true;
+          }
           return { value: record, close: async () => { await launchDone.promise; await stop(record); } };
         });
         const hold = supervisor.begin(id);
@@ -463,7 +521,7 @@ export async function createChromeManager({ root, supervisor }) {
   return {
     start,
     cancelLaunchesForShutdown() { lifetime.abort(new Error('Browser launch cancelled by daemon shutdown')); },
-    waitForLaunches() { return starting; },
+    async waitForLaunches() { await Promise.allSettled([starting, ...pendingStarts]); },
     suspendLaunches() {
       launchAdmission.abort(new Error('Browser launch cancelled by stop --all'));
       return () => { launchAdmission = new AbortController(); };

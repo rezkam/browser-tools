@@ -342,3 +342,58 @@ test('shutdown failure retains the browser handle for a shutdown retry', async (
   assert.equal(attempts, 2);
   assert.equal(owner.running, null);
 });
+
+test('a free tab goes to the waiting member holding the fewest, so one burst cannot starve another', async (t) => {
+  const running = chrome();
+  const owner = createTabPool({ launchChrome: async () => running, maxTabs: 1, tabSeconds: 60, log() {} });
+  t.after(() => owner.close());
+  const busy = { log() {}, closed: false };
+  const quiet = { log() {}, closed: false };
+  const add = (member) => { const response = new Response(); owner.add(response, 'fixture', member); return response; };
+  const first = add(busy);
+  await until(() => first.granted);
+  const burst = [add(busy), add(busy), add(busy)];
+  const late = add(quiet);
+  first.cancel();
+  await until(() => late.granted);
+  assert.deepEqual(burst.map(({ granted }) => granted), [false, false, false]);
+  late.cancel();
+  await until(() => burst[0].granted);
+});
+
+test('a member that leaves loses only its own leases and its tab_lease lines go to it', async (t) => {
+  const running = chrome();
+  const owner = createTabPool({ launchChrome: async () => running, maxTabs: 2, tabSeconds: 60, log() { assert.fail('pool log used'); } });
+  t.after(() => owner.close());
+  const member = () => { const lines = []; return { lines, log: (line) => lines.push(line), closed: false }; };
+  const leaving = member();
+  const staying = member();
+  const add = (member) => { const response = new Response(); owner.add(response, 'fixture', member); return response; };
+  const gone = add(leaving);
+  const kept = add(staying);
+  const queued = add(leaving);
+  await until(() => gone.granted && kept.granted);
+  owner.leave(leaving);
+  await until(() => owner.counts.tabs === 1);
+  assert.deepEqual(gone.lines.at(-1), { ended: 'closed' });
+  assert.deepEqual(queued.lines.at(-1), { ended: 'closed' });
+  assert.equal(kept.writableEnded, undefined);
+  assert.deepEqual(leaving.lines.map(({ ended }) => ended), ['closed', 'closed']);
+  assert.deepEqual(staying.lines, []);
+  const refused = add(leaving);
+  assert.equal(refused.status, 503);
+});
+
+test('an idle browser stops on request, a busy one does not', async (t) => {
+  const running = chrome();
+  const owner = createTabPool({ launchChrome: async () => running, maxTabs: 1, tabSeconds: 60, log() {} });
+  t.after(() => owner.close());
+  const response = new Response();
+  owner.add(response, 'fixture');
+  await until(() => response.granted);
+  assert.equal(await owner.stopIfIdle(), false);
+  response.cancel();
+  await until(() => owner.counts.tabs === 0);
+  assert.equal(await owner.stopIfIdle(), true);
+  assert.equal(owner.running, null);
+});

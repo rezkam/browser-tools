@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto';
 
 // Transport-independent owner of the service, lazy browser, and individual lease lifecycles.
 // Queued leases hold no slot. Allocating leases keep their slot until late resources are disposed.
+// A lease may belong to a member, one of several clients sharing the browser: its tab_lease lines go
+// to that member, and a free tab goes to the waiting member that holds the fewest (on a tie, the one
+// served longest ago), so one client's burst cannot starve another.
 export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, log, idleMs }) {
   const waiting = [];
   const held = new Set();
@@ -10,6 +13,8 @@ export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, 
   let service = { phase: 'open' };
   let browser = { phase: 'idle' };
   let idleTimer;
+  const lastGrant = new Map();
+  let grants = 0;
 
   function scheduleIdle() {
     clearTimeout(idleTimer);
@@ -85,11 +90,25 @@ export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, 
       if (lease.cleanup.phase === 'failed') void dispose(lease);
     }
     while (held.size < maxTabs && waiting.length > 0) {
-      const lease = waiting.shift();
+      const [lease] = waiting.splice(nextWaiting(), 1);
+      lastGrant.set(lease.member, ++grants);
       lease.state = { phase: 'allocating' };
       held.add(lease);
       track(allocations, grant(lease));
     }
+  }
+
+  function nextWaiting() {
+    const holding = new Map();
+    for (const lease of held) holding.set(lease.member, (holding.get(lease.member) ?? 0) + 1);
+    const rank = ({ member }) => [holding.get(member) ?? 0, lastGrant.get(member) ?? 0];
+    let best = 0;
+    for (let index = 1; index < waiting.length; index++) {
+      const [held, served] = rank(waiting[index]);
+      const [bestHeld, bestServed] = rank(waiting[best]);
+      if (held < bestHeld || (held === bestHeld && served < bestServed)) best = index;
+    }
+    return best;
   }
 
   function write(lease, line) {
@@ -132,7 +151,7 @@ export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, 
     clearTimeout(lease.timer);
     const queued = waiting.indexOf(lease);
     if (queued >= 0) waiting.splice(queued, 1);
-    log({
+    (lease.member?.log ?? log)({
       event: 'tab_lease',
       client: lease.client,
       waited_ms: (lease.granted ?? Date.now()) - lease.asked,
@@ -199,15 +218,27 @@ export function createTabPool({ launchChrome, maxTabs, tabSeconds, proxyServer, 
   return {
     get running() { return browser.phase === 'running' ? browser.value : null; },
     get counts() { return { tabs: held.size, waiting: waiting.length }; },
-    add(response, client) {
-      if (service.phase !== 'open') { response.writeHead(503).end(); return; }
-      const lease = { state: { phase: 'queued' }, cleanup: { phase: 'pending' }, client, asked: Date.now(), response };
+    add(response, client, member) {
+      if (service.phase !== 'open' || member?.closed) { response.writeHead(503).end(); return; }
+      const lease = { state: { phase: 'queued' }, cleanup: { phase: 'pending' }, client, member, asked: Date.now(), response };
       response.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' });
       response.flushHeaders();
       response.on('close', () => end(lease, 'released'));
       waiting.push(lease);
       clearTimeout(idleTimer);
       pump();
+    },
+    // Ends the leases of a member that stopped sharing the browser; other members keep theirs.
+    leave(member) {
+      member.closed = true;
+      for (const lease of [...held, ...waiting]) if (lease.member === member) end(lease, 'closed');
+      pump();
+    },
+    // Stops a running browser that holds no tab and has none waiting, so its slot can go to another.
+    async stopIfIdle() {
+      if (browser.phase !== 'running' || held.size || waiting.length) return false;
+      await stopBrowser(browser.value);
+      return true;
     },
     close,
   };
