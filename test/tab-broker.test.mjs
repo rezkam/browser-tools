@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
@@ -379,7 +379,31 @@ test('a client that leaves ends only its own tabs, and the last one stops the sh
   assert.equal(inspectProcess(pid), null);
 });
 
-test('a renderer crash is reported to every client with the page it was showing', { skip }, async (t) => {
+// Renderer processes under a Chrome browser process, as the kernel would pick them under memory pressure.
+function rendererPids(browserPid) {
+  const children = new Map();
+  for (const name of readdirSync('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = readFileSync(`/proc/${name}/stat`, 'utf8');
+      const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+      children.set(ppid, [...(children.get(ppid) ?? []), Number(name)]);
+    } catch {}
+  }
+  const renderers = [];
+  const pending = [browserPid];
+  while (pending.length) {
+    const pid = pending.pop();
+    pending.push(...(children.get(pid) ?? []));
+    try {
+      // Chromium may rewrite a child's argv into one space-separated string.
+      if (/(?:^|[\s\0])--type=renderer(?:[\s\0]|$)/.test(readFileSync(`/proc/${pid}/cmdline`, 'utf8'))) renderers.push(pid);
+    } catch {}
+  }
+  return renderers;
+}
+
+test('a killed renderer is reported to every client with the page it was showing', { skip: skip || (process.platform !== 'linux' && 'renderers are found through /proc') }, async (t) => {
   const lines = [];
   const { pool } = await supervisedPool(t, { log: () => {} });
   const served = await pool.serve({ headless: true, env: chromeSessionEnv(), chromeBin, log: (line) => lines.push(line) }, new AbortController().signal);
@@ -387,12 +411,10 @@ test('a renderer crash is reported to every client with the page it was showing'
   try {
     assert.equal(pool.inventory()[0].pages, 1);
     const { browser, page } = await connectLeasedTab({ cdpUrl: lease.cdpUrl, tabUrl: lease.tabUrl });
-    try {
-      await page.goto('data:text/html,<title>doomed</title>');
-      // Page.crash kills the renderer on every build; chrome://crash is refused by branded Chrome.
-      const session = await page.createCDPSession();
-      await session.send('Page.crash').catch(() => {});
-    } finally { await browser.disconnect(); }
+    try { await page.goto('data:text/html,<title>doomed</title>'); } finally { await browser.disconnect(); }
+    const renderers = rendererPids(listeningPidsForPort(pool.cdpPort)[0]);
+    assert.ok(renderers.length >= 1, 'the page has a renderer process');
+    for (const pid of renderers) process.kill(pid, 'SIGKILL');
     const deadline = Date.now() + 10_000;
     while (!lines.some(({ event }) => event === 'renderer_crashed') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
     const crash = lines.find(({ event }) => event === 'renderer_crashed');
