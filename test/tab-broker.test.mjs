@@ -389,13 +389,15 @@ test('a renderer crash is reported to every client with the page it was showing'
     const { browser, page } = await connectLeasedTab({ cdpUrl: lease.cdpUrl, tabUrl: lease.tabUrl });
     try {
       await page.goto('data:text/html,<title>doomed</title>');
-      await page.goto('chrome://crash').catch(() => {});
+      // Page.crash kills the renderer on every build; chrome://crash is refused by branded Chrome.
+      const session = await page.createCDPSession();
+      await session.send('Page.crash').catch(() => {});
     } finally { await browser.disconnect(); }
     const deadline = Date.now() + 10_000;
     while (!lines.some(({ event }) => event === 'renderer_crashed') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
     const crash = lines.find(({ event }) => event === 'renderer_crashed');
     assert.ok(crash, 'renderer_crashed was reported');
-    assert.match(crash.url, /^(data:text\/html|chrome:\/\/crash)/);
+    assert.match(crash.url, /^data:text\/html/);
     assert.equal(typeof crash.status, 'string');
   } finally { lease.release(); }
 });
